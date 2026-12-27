@@ -13,9 +13,9 @@ No USB-C cable or Xcode install is needed. Follow these steps once on your perso
    - Enable **Gists: Read and write** only. Leave all other permissions off.
    - Copy the token.
 4. Push this repo to your personal GitHub and enable **Settings → Pages → Deploy from branch (`main`, `/docs`)**.
-   - Your mobile Tag Page URL is `https://<your-username>.github.io/dj-inbox-sync/`.
+   - Your mobile Tag Page URL is `https://crypticcoder2502.github.io/dj-inbox-sync/`.
 5. Open that URL once in **iPhone Safari** (do not add it as a standalone Home Screen app, because Safari and standalone web apps do not share `localStorage`).
-6. Enter your **Gist ID** and **Token** in Settings, tap **Save Settings**, and tap **Test Gist**.
+6. Enter your **Gist ID** (`673185a42858b7da385917b9dcd5b342`) and **Token** in Settings, tap **Save Settings**, and tap **Test Gist**.
 
 ## Shortcut 1: Share Sheet ("Tag for DJ")
 
@@ -27,7 +27,7 @@ Use this for Spotify, Apple Music, Beatport, and Shazam links.
 4. Set **Receive** to **URLs** and **Text**.
 5. Add these 3 actions:
    - **URL Encode** → Input: `Shortcut Input`
-   - **URL** → `https://<your-username>.github.io/dj-inbox-sync/?text=[URL Encoded Text]`
+   - **URL** → `https://crypticcoder2502.github.io/dj-inbox-sync/?text=[URL Encoded Text]`
    - **Open URLs** → Input: `URL`
 
 ## Shortcut 2: Instagram Reels & Live Audio ("Shazam for DJ")
@@ -40,7 +40,7 @@ Use this while listening on Instagram Reels, in a car, or at a club.
    - **URL Encode** → `Shazam Media` (tap and pick **Title**)
    - **URL Encode** → `Shazam Media` (tap and pick **Artist**)
    - **URL Encode** → `Shazam Media` (tap and pick **Apple Music URL**)
-   - **URL** → `https://<your-username>.github.io/dj-inbox-sync/?source=shazam&title=[Encoded Title]&artist=[Encoded Artist]&url=[Encoded Apple Music URL]`
+   - **URL** → `https://crypticcoder2502.github.io/dj-inbox-sync/?source=shazam&title=[Encoded Title]&artist=[Encoded Artist]&url=[Encoded Apple Music URL]`
    - **Open URLs** → Input: `URL`
 3. Optional: Map **Shazam for DJ** to **Settings → Action Button** or **Settings → Accessibility → Touch → Back Tap → Double Tap**.
 
