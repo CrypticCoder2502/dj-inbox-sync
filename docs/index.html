@@ -182,8 +182,8 @@
 
   <section id="settings-panel" class="settings-panel">
     <div class="label">GitHub Gist Connection (Stored Locally in Safari)</div>
-    <input id="cfg-gist-id" class="field" placeholder="Private Gist ID" autocomplete="off">
-    <input id="cfg-token" class="field" type="password" placeholder="Fine-grained GitHub Token (Gists only)" autocomplete="off">
+    <input id="cfg-gist-id" class="field" placeholder="Private Gist ID" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+    <input id="cfg-token" class="field" type="text" placeholder="Fine-grained GitHub Token (github_pat_...)" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
     <div class="row">
       <button id="btn-save-cfg" class="btn-sec" type="button">Save Settings</button>
       <button id="btn-test-cfg" class="btn-sec" type="button">Test Gist</button>
@@ -525,7 +525,7 @@
         $("cfg-msg").textContent = "Enter both Gist ID and token first.";
         return;
       }
-      $("cfg-msg").textContent = "Checking Gist...";
+      $("cfg-msg").textContent = "Checking Gist (" + token.length + " chars)...";
       try {
         const items = await fetchInbox(gistId, token);
         const pending = items.filter((x) => x.status === "pending").length;
