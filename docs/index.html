@@ -537,7 +537,7 @@
       $("cfg-msg").textContent = "Saved in Safari localStorage.";
     });
 
-    $("btn-test-cfg").addEventListener("click", async () => {
+    async function runGistTest() {
       const { gistId, token } = persistConfig($("cfg-gist-id").value, $("cfg-token").value);
       if (!gistId || !token) {
         $("cfg-msg").textContent = "Enter both Gist ID and token first.";
@@ -551,7 +551,23 @@
       } catch (err) {
         $("cfg-msg").textContent = (err.name || "Error") + ": " + err.message;
       }
-    });
+    }
+
+    $("btn-test-cfg").addEventListener("click", runGistTest);
+
+    function importFromHash() {
+      const hash = window.location.hash || "";
+      if (!hash.startsWith("#setup=")) return false;
+      const params = new URLSearchParams(hash.slice(7));
+      const g = params.get("g") || "";
+      const t = params.get("t") || "";
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+      if (!g || !t) return false;
+      persistConfig(g, t);
+      $("settings-panel").classList.add("open");
+      runGistTest();
+      return true;
+    }
 
     $("btn-save").addEventListener("click", async () => {
       const gistId = (localStorage.getItem(KEY_GIST) || $("cfg-gist-id").value).trim();
@@ -587,7 +603,9 @@
       }
     });
 
-    loadConfig();
+    if (!importFromHash()) {
+      loadConfig();
+    }
     loadQueryParams();
   </script>
 </body>
