@@ -500,21 +500,27 @@
       $("settings-panel").classList.toggle("open");
     });
 
-    $("btn-save-cfg").addEventListener("click", () => {
-      const cleanId = cleanGistId($("cfg-gist-id").value);
-      const cleanTok = cleanToken($("cfg-token").value);
+    function persistConfig(rawId, rawTok) {
+      const cleanId = cleanGistId(rawId);
+      const cleanTok = cleanToken(rawTok);
       $("cfg-gist-id").value = cleanId;
       $("cfg-token").value = cleanTok;
-      localStorage.setItem(KEY_GIST, cleanId);
-      localStorage.setItem(KEY_TOKEN, cleanTok);
+      try {
+        localStorage.setItem(KEY_GIST, cleanId);
+        localStorage.setItem(KEY_TOKEN, cleanTok);
+      } catch (e) {
+        $("cfg-msg").textContent = "Safari blocked localStorage (turn off Private Browsing).";
+      }
+      return { gistId: cleanId, token: cleanTok };
+    }
+
+    $("btn-save-cfg").addEventListener("click", () => {
+      persistConfig($("cfg-gist-id").value, $("cfg-token").value);
       $("cfg-msg").textContent = "Saved in Safari localStorage.";
     });
 
     $("btn-test-cfg").addEventListener("click", async () => {
-      const gistId = cleanGistId($("cfg-gist-id").value);
-      const token = cleanToken($("cfg-token").value);
-      $("cfg-gist-id").value = gistId;
-      $("cfg-token").value = token;
+      const { gistId, token } = persistConfig($("cfg-gist-id").value, $("cfg-token").value);
       if (!gistId || !token) {
         $("cfg-msg").textContent = "Enter both Gist ID and token first.";
         return;
