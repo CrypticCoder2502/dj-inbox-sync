@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,7 @@ from typing import Any
 INBOX_FILENAME = "dj-inbox.json"
 DEFAULT_ICLOUD_PATH = "~/Library/Mobile Documents/com~apple~CloudDocs/DJ-Inbox/dj-inbox.json"
 DEFAULT_PAGE_URL = "https://crypticcoder2502.github.io/dj-inbox-sync/"
+DEFAULT_ITUNES_COUNTRY = "in"
 ODESLI_ENDPOINT = "https://api.song.link/v1-alpha.1/links"
 
 
@@ -136,8 +139,11 @@ def parse_odesli_response(data: dict[str, Any]) -> dict[str, str | None]:
     }
 
 
-def resolve_with_odesli(source_url: str, timeout: int = 10) -> dict[str, str | None]:
-    query = urllib.parse.urlencode({"url": source_url})
+def resolve_with_odesli(source_url: str, api_key: str = "", timeout: int = 10) -> dict[str, str | None]:
+    params: dict[str, str] = {"url": source_url}
+    if api_key:
+        params["key"] = api_key
+    query = urllib.parse.urlencode(params)
     req = urllib.request.Request(
         f"{ODESLI_ENDPOINT}?{query}",
         headers={"User-Agent": "dj-inbox-sync"},
@@ -147,7 +153,114 @@ def resolve_with_odesli(source_url: str, timeout: int = 10) -> dict[str, str | N
     return parse_odesli_response(data)
 
 
-def enrich_item(item: dict[str, Any], fetch_remote: bool = True) -> bool:
+def parse_apple_music_url(source_url: str, default_country: str = DEFAULT_ITUNES_COUNTRY) -> tuple[str | None, str]:
+    parsed = urllib.parse.urlparse(source_url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    segments = [s for s in parsed.path.split("/") if s]
+    country = segments[0].lower() if segments and re.fullmatch(r"[a-z]{2}", segments[0], re.I) else default_country
+    track_id = (qs.get("i") or [None])[0]
+    if not track_id:
+        for seg in reversed(segments):
+            if seg.isdigit():
+                track_id = seg
+                break
+    return track_id, country
+
+
+def resolve_apple_music_url(
+    source_url: str, default_country: str = DEFAULT_ITUNES_COUNTRY, timeout: int = 10
+) -> dict[str, str | None]:
+    track_id, country = parse_apple_music_url(source_url, default_country)
+    if not track_id:
+        return {}
+    query = urllib.parse.urlencode({"id": track_id, "country": country})
+    req = urllib.request.Request(
+        f"https://itunes.apple.com/lookup?{query}",
+        headers={"User-Agent": "dj-inbox-sync"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    results = data.get("results") or []
+    if not results:
+        return {}
+    entry = results[0]
+    return {
+        "artist": entry.get("artistName"),
+        "title": entry.get("trackName") or entry.get("collectionName"),
+        "appleMusicUrl": entry.get("trackViewUrl") or source_url,
+    }
+
+
+def resolve_spotify_url(source_url: str, timeout: int = 10) -> dict[str, str | None]:
+    req = urllib.request.Request(source_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        page = resp.read().decode("utf-8", "ignore")
+    m_title = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', page)
+    m_desc = re.search(r'<meta\s+property="og:description"\s+content="([^"]+)"', page)
+    title = html.unescape(m_title.group(1)).strip() if m_title else None
+    artist = None
+    if m_desc:
+        desc = html.unescape(m_desc.group(1)).strip()
+        artist = desc.split("·", 1)[0].strip() or None
+    return {"artist": artist, "title": title}
+
+
+def search_itunes_track(
+    artist: str, title: str, country: str = DEFAULT_ITUNES_COUNTRY, timeout: int = 10
+) -> dict[str, str | None]:
+    term = f"{artist} {title}".strip()
+    if not term:
+        return {}
+    query = urllib.parse.urlencode({"term": term, "entity": "song", "country": country, "limit": 1})
+    req = urllib.request.Request(
+        f"https://itunes.apple.com/search?{query}",
+        headers={"User-Agent": "dj-inbox-sync"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    results = data.get("results") or []
+    if not results:
+        return {}
+    entry = results[0]
+    return {
+        "artist": entry.get("artistName"),
+        "title": entry.get("trackName"),
+        "appleMusicUrl": entry.get("trackViewUrl"),
+    }
+
+
+def resolve_track_metadata(
+    source_url: str,
+    artist: str = "",
+    title: str = "",
+    country: str = DEFAULT_ITUNES_COUNTRY,
+    odesli_api_key: str = "",
+) -> dict[str, str | None]:
+    info: dict[str, str | None] = {}
+    low = source_url.lower()
+    if "music.apple.com" in low:
+        info.update(resolve_apple_music_url(source_url, default_country=country))
+    elif "spotify.com" in low:
+        info.update(resolve_spotify_url(source_url))
+        found_artist = info.get("artist") or artist
+        found_title = info.get("title") or title
+        if found_artist or found_title:
+            am = search_itunes_track(found_artist, found_title, country=country)
+            if am.get("appleMusicUrl"):
+                info["appleMusicUrl"] = am["appleMusicUrl"]
+    elif odesli_api_key and source_url:
+        info.update(resolve_with_odesli(source_url, api_key=odesli_api_key))
+    elif artist or title:
+        info.update(search_itunes_track(artist, title, country=country))
+    return info
+
+
+def enrich_item(
+    item: dict[str, Any],
+    fetch_remote: bool = True,
+    country: str = DEFAULT_ITUNES_COUNTRY,
+    odesli_api_key: str = "",
+) -> bool:
     """Resolve missing streaming URLs and metadata. Returns True if item changed."""
     changed = False
     resolved = item.setdefault("resolved", {})
@@ -162,12 +275,18 @@ def enrich_item(item: dict[str, Any], fetch_remote: bool = True) -> bool:
 
     needs_lookup = bool(
         fetch_remote
-        and source_url
+        and (source_url or item.get("artist") or item.get("title"))
         and (not resolved.get("appleMusicUrl") or not item.get("artist") or not item.get("title"))
     )
     if needs_lookup:
         try:
-            info = resolve_with_odesli(source_url)
+            info = resolve_track_metadata(
+                source_url,
+                artist=item.get("artist") or "",
+                title=item.get("title") or "",
+                country=country,
+                odesli_api_key=odesli_api_key,
+            )
             if info.get("appleMusicUrl") and not resolved.get("appleMusicUrl"):
                 resolved["appleMusicUrl"] = info["appleMusicUrl"]
                 changed = True
@@ -181,7 +300,7 @@ def enrich_item(item: dict[str, Any], fetch_remote: bool = True) -> bool:
                 item["title"] = info["title"]
                 changed = True
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            print(f"  [warn] Odesli lookup skipped for {source_url}: {exc}", file=sys.stderr)
+            print(f"  [warn] Metadata lookup skipped for {source_url or item.get('title')}: {exc}", file=sys.stderr)
 
     return changed
 
@@ -394,9 +513,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     pending = [x for x in items if x.get("status") == "pending"]
+    country = get_setting("ITUNES_COUNTRY", env_map, DEFAULT_ITUNES_COUNTRY)
+    odesli_api_key = get_setting("ODESLI_API_KEY", env_map, "")
     any_changed = False
     for item in pending:
-        if enrich_item(item, fetch_remote=not args.no_resolve):
+        if enrich_item(item, fetch_remote=not args.no_resolve, country=country, odesli_api_key=odesli_api_key):
             any_changed = True
 
     if any_changed and not args.dry_run:

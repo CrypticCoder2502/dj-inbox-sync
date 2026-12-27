@@ -45,7 +45,7 @@ class DjSyncTests(unittest.TestCase):
         self.assertEqual(out["appleMusicUrl"], "https://music.apple.com/us/album/move/123")
         self.assertEqual(out["beatportUrl"], "https://www.beatport.com/track/move/456")
 
-    def test_enrich_item_populates_missing_fields_from_odesli(self) -> None:
+    def test_enrich_item_populates_missing_fields_from_resolver(self) -> None:
         item = {
             "id": "t1",
             "sourceUrl": "https://open.spotify.com/track/xyz",
@@ -56,17 +56,27 @@ class DjSyncTests(unittest.TestCase):
             "status": "pending",
         }
         fake = {
-            "appleMusicUrl": "https://music.apple.com/track/99",
+            "appleMusicUrl": "https://music.apple.com/in/album/like/99",
             "beatportUrl": None,
             "artist": "Mau P",
             "title": "Like I Like It",
         }
-        with mock.patch.object(dj_sync, "resolve_with_odesli", return_value=fake):
+        with mock.patch.object(dj_sync, "resolve_track_metadata", return_value=fake):
             changed = dj_sync.enrich_item(item, fetch_remote=True)
         self.assertTrue(changed)
         self.assertEqual(item["artist"], "Mau P")
         self.assertEqual(item["title"], "Like I Like It")
-        self.assertEqual(item["resolved"]["appleMusicUrl"], "https://music.apple.com/track/99")
+        self.assertEqual(item["resolved"]["appleMusicUrl"], "https://music.apple.com/in/album/like/99")
+
+    def test_parse_apple_music_url_extracts_track_id_and_country(self) -> None:
+        tid, cc = dj_sync.parse_apple_music_url(
+            "https://music.apple.com/in/album/replace-it/6828876584?i=6828876923"
+        )
+        self.assertEqual(tid, "6828876923")
+        self.assertEqual(cc, "in")
+        tid2, cc2 = dj_sync.parse_apple_music_url("https://music.apple.com/us/song/test/123456")
+        self.assertEqual(tid2, "123456")
+        self.assertEqual(cc2, "us")
 
     def test_mark_items_synced_filters_by_id_or_all(self) -> None:
         items = [
