@@ -22,7 +22,16 @@ INBOX_FILENAME = "dj-inbox.json"
 DEFAULT_ICLOUD_PATH = "~/Library/Mobile Documents/com~apple~CloudDocs/DJ-Inbox/dj-inbox.json"
 DEFAULT_PAGE_URL = "https://crypticcoder2502.github.io/dj-inbox-sync/"
 DEFAULT_ITUNES_COUNTRY = "in"
+DEFAULT_NOT_FOUND_FILE = "youtube-not-found.md"
 ODESLI_ENDPOINT = "https://api.song.link/v1-alpha.1/links"
+
+_YOUTUBE_NOISE_RE = re.compile(
+    r"[\(\[]\s*(?:official(?:\s+music|\s+lyric|\s+hd|\s+4k)?\s*(?:video|audio|visualizer|mv)|"
+    r"lyric(?:s)?\s*video|audio\s*only|visualizer|full\s*(?:song|audio|video)|"
+    r"4k\s*remaster|remastered(?:\s+\d{4})?|hd|hq|mv)\s*[\)\]]",
+    re.IGNORECASE,
+)
+_STOP_WORDS = {"the", "a", "an", "and", "or", "of", "in", "on", "to", "for", "feat", "ft", "featuring", "x", "vs"}
 
 
 def load_dotenv(env_path: Path) -> dict[str, str]:
@@ -205,13 +214,90 @@ def resolve_spotify_url(source_url: str, timeout: int = 10) -> dict[str, str | N
     return {"artist": artist, "title": title}
 
 
+def _normalize_tokens(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return {w for w in words if len(w) > 1 and w not in _STOP_WORDS}
+
+
+def is_track_match(query_artist: str, query_title: str, cand_artist: str, cand_title: str) -> bool:
+    q_title = _normalize_tokens(query_title)
+    c_title = _normalize_tokens(cand_title)
+    if not q_title or not c_title:
+        return False
+    title_overlap = len(q_title & c_title) / len(q_title)
+    if title_overlap < 0.5:
+        return False
+    q_artist = _normalize_tokens(query_artist)
+    if not q_artist:
+        return True
+    c_combined = _normalize_tokens(f"{cand_artist} {cand_title}")
+    return bool(q_artist & c_combined)
+
+
+def parse_youtube_title(raw_title: str, author_name: str = "") -> tuple[str, str]:
+    cleaned = html.unescape(raw_title or "").strip()
+    cleaned = _YOUTUBE_NOISE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—|")
+
+    primary = cleaned.split("|", 1)[0].strip() if "|" in cleaned else cleaned
+    for sep in (" - ", " – ", " — "):
+        if sep in primary:
+            left, right = primary.split(sep, 1)
+            if left.strip() and right.strip():
+                return left.strip(), right.strip()
+
+    author = re.sub(r"\s*-\s*Topic$", "", (author_name or "").strip(), flags=re.IGNORECASE)
+    author = re.sub(r"VEVO$", "", author, flags=re.IGNORECASE).strip()
+    return author, primary
+
+
+def resolve_youtube_url(source_url: str, timeout: int = 10) -> dict[str, str | None]:
+    query = urllib.parse.urlencode({"url": source_url, "format": "json"})
+    req = urllib.request.Request(
+        f"https://www.youtube.com/oembed?{query}",
+        headers={"User-Agent": "dj-inbox-sync"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    artist, title = parse_youtube_title(data.get("title") or "", data.get("author_name") or "")
+    return {"artist": artist or None, "title": title or None}
+
+
+def search_beatport_track(artist: str, title: str, timeout: int = 10) -> str | None:
+    terms = []
+    if artist.strip():
+        terms.append(f'"{artist.strip()}"')
+    if title.strip():
+        terms.append(f'"{title.strip()}"')
+    if not terms:
+        return None
+    query = urllib.parse.urlencode({"q": f"site:beatport.com/track {' '.join(terms)}"})
+    req = urllib.request.Request(
+        "https://lite.duckduckgo.com/lite/",
+        data=query.encode("utf-8"),
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = urllib.parse.unquote(resp.read().decode("utf-8", "ignore"))
+    matches = list(dict.fromkeys(re.findall(r"https?://(?:www\.)?beatport\.com/track/([a-zA-Z0-9_-]+)/(\d+)", body)))
+    q_title = _normalize_tokens(title)
+    for slug, track_id in matches:
+        slug_tokens = _normalize_tokens(slug.replace("-", " "))
+        if not q_title or (len(q_title & slug_tokens) / len(q_title)) >= 0.5:
+            return f"https://www.beatport.com/track/{slug}/{track_id}"
+    return None
+
+
 def search_itunes_track(
-    artist: str, title: str, country: str = DEFAULT_ITUNES_COUNTRY, timeout: int = 10
+    artist: str, title: str, country: str = DEFAULT_ITUNES_COUNTRY, timeout: int = 10, require_match: bool = False
 ) -> dict[str, str | None]:
     term = f"{artist} {title}".strip()
     if not term:
         return {}
-    query = urllib.parse.urlencode({"term": term, "entity": "song", "country": country, "limit": 1})
+    query = urllib.parse.urlencode({"term": term, "entity": "song", "country": country, "limit": 5})
     req = urllib.request.Request(
         f"https://itunes.apple.com/search?{query}",
         headers={"User-Agent": "dj-inbox-sync"},
@@ -219,14 +305,21 @@ def search_itunes_track(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     results = data.get("results") or []
-    if not results:
-        return {}
-    entry = results[0]
-    return {
-        "artist": entry.get("artistName"),
-        "title": entry.get("trackName"),
-        "appleMusicUrl": entry.get("trackViewUrl"),
-    }
+    for entry in results:
+        cand_artist = entry.get("artistName") or ""
+        cand_title = entry.get("trackName") or ""
+        if not require_match or is_track_match(artist, title, cand_artist, cand_title):
+            return {
+                "artist": cand_artist or None,
+                "title": cand_title or None,
+                "appleMusicUrl": entry.get("trackViewUrl"),
+            }
+    return {}
+
+
+def is_youtube_source(source_url: str, source_app: str = "") -> bool:
+    low = (source_url or "").lower()
+    return (source_app or "").lower() == "youtube" or "youtube.com" in low or "youtu.be" in low
 
 
 def resolve_track_metadata(
@@ -235,23 +328,56 @@ def resolve_track_metadata(
     title: str = "",
     country: str = DEFAULT_ITUNES_COUNTRY,
     odesli_api_key: str = "",
-) -> dict[str, str | None]:
-    info: dict[str, str | None] = {}
+    source_app: str = "",
+) -> dict[str, Any]:
+    info: dict[str, Any] = {}
     low = source_url.lower()
+    if is_youtube_source(source_url, source_app):
+        if source_url and (not artist or not title):
+            yt = resolve_youtube_url(source_url)
+            artist = artist or (yt.get("artist") or "")
+            title = title or (yt.get("title") or "")
+            if yt.get("artist"):
+                info["artist"] = yt["artist"]
+            if yt.get("title"):
+                info["title"] = yt["title"]
+        bp_url = search_beatport_track(artist, title) if (artist or title) else None
+        if bp_url:
+            info["beatportUrl"] = bp_url
+            info["matchedPlatform"] = "beatport"
+            info["notFound"] = False
+            return info
+        am = search_itunes_track(artist, title, country=country, require_match=True) if (artist or title) else {}
+        if am.get("appleMusicUrl"):
+            info["appleMusicUrl"] = am["appleMusicUrl"]
+            if not info.get("artist") and am.get("artist"):
+                info["artist"] = am["artist"]
+            if not info.get("title") and am.get("title"):
+                info["title"] = am["title"]
+            info["matchedPlatform"] = "apple_music"
+            info["notFound"] = False
+            return info
+        info["matchedPlatform"] = "not_found"
+        info["notFound"] = True
+        return info
+
     if "music.apple.com" in low:
         info.update(resolve_apple_music_url(source_url, default_country=country))
+        if info.get("appleMusicUrl"):
+            info["matchedPlatform"] = "apple_music"
     elif "spotify.com" in low:
         info.update(resolve_spotify_url(source_url))
         found_artist = info.get("artist") or artist
         found_title = info.get("title") or title
         if found_artist or found_title:
-            am = search_itunes_track(found_artist, found_title, country=country)
+            am = search_itunes_track(found_artist, found_title, country=country, require_match=True)
             if am.get("appleMusicUrl"):
                 info["appleMusicUrl"] = am["appleMusicUrl"]
+                info["matchedPlatform"] = "apple_music"
     elif odesli_api_key and source_url:
         info.update(resolve_with_odesli(source_url, api_key=odesli_api_key))
     elif artist or title:
-        info.update(search_itunes_track(artist, title, country=country))
+        info.update(search_itunes_track(artist, title, country=country, require_match=True))
     return info
 
 
@@ -265,6 +391,8 @@ def enrich_item(
     changed = False
     resolved = item.setdefault("resolved", {})
     source_url = (item.get("sourceUrl") or "").strip()
+    source_app = (item.get("sourceApp") or "").strip()
+    youtube = is_youtube_source(source_url, source_app)
 
     if source_url and "music.apple.com" in source_url and not resolved.get("appleMusicUrl"):
         resolved["appleMusicUrl"] = source_url
@@ -273,11 +401,21 @@ def enrich_item(
         resolved["beatportUrl"] = source_url
         changed = True
 
-    needs_lookup = bool(
-        fetch_remote
-        and (source_url or item.get("artist") or item.get("title"))
-        and (not resolved.get("appleMusicUrl") or not item.get("artist") or not item.get("title"))
-    )
+    if youtube:
+        needs_lookup = bool(
+            fetch_remote
+            and (source_url or item.get("artist") or item.get("title"))
+            and not resolved.get("beatportUrl")
+            and not resolved.get("appleMusicUrl")
+            and not resolved.get("notFound")
+        )
+    else:
+        needs_lookup = bool(
+            fetch_remote
+            and (source_url or item.get("artist") or item.get("title"))
+            and (not resolved.get("appleMusicUrl") or not item.get("artist") or not item.get("title"))
+        )
+
     if needs_lookup:
         try:
             info = resolve_track_metadata(
@@ -286,12 +424,19 @@ def enrich_item(
                 title=item.get("title") or "",
                 country=country,
                 odesli_api_key=odesli_api_key,
+                source_app=source_app,
             )
             if info.get("appleMusicUrl") and not resolved.get("appleMusicUrl"):
                 resolved["appleMusicUrl"] = info["appleMusicUrl"]
                 changed = True
             if info.get("beatportUrl") and not resolved.get("beatportUrl"):
                 resolved["beatportUrl"] = info["beatportUrl"]
+                changed = True
+            if info.get("matchedPlatform") and resolved.get("matchedPlatform") != info["matchedPlatform"]:
+                resolved["matchedPlatform"] = info["matchedPlatform"]
+                changed = True
+            if "notFound" in info and resolved.get("notFound") != info["notFound"]:
+                resolved["notFound"] = info["notFound"]
                 changed = True
             if info.get("artist") and not item.get("artist"):
                 item["artist"] = info["artist"]
@@ -335,27 +480,84 @@ def format_tags(tags: dict[str, Any]) -> str:
     return " | ".join(parts) if parts else "(no tags)"
 
 
+def is_youtube_not_found(item: dict[str, Any]) -> bool:
+    resolved = item.get("resolved") or {}
+    return bool(
+        is_youtube_source(item.get("sourceUrl") or "", item.get("sourceApp") or "")
+        and (resolved.get("notFound") or (not resolved.get("beatportUrl") and not resolved.get("appleMusicUrl")))
+    )
+
+
+def render_youtube_not_found(items: list[dict[str, Any]]) -> str:
+    missing = [x for x in items if is_youtube_not_found(x)]
+    lines = ["# YouTube Songs Not Found (Beatport & Apple Music)", ""]
+    if not missing:
+        lines.append("No missing YouTube tracks.")
+        return "\n".join(lines) + "\n"
+    for idx, item in enumerate(missing, 1):
+        artist = item.get("artist") or "Unknown Artist"
+        title = item.get("title") or "Untitled"
+        tag_str = format_tags(item.get("tags") or {})
+        lines.append(f"## {idx}. {artist} — {title}")
+        lines.append(f"- **ID:** `{item.get('id', '')}`")
+        lines.append(f"- **Tags:** {tag_str}")
+        if item.get("sourceUrl"):
+            lines.append(f"- **YouTube:** {item['sourceUrl']}")
+        if item.get("notes"):
+            lines.append(f"- **Note:** {item['notes']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def render_checklist(items: list[dict[str, Any]]) -> str:
     lines = ["# DJ Inbox Pending Checklist", ""]
     if not items:
         lines.append("No pending tracks.")
         return "\n".join(lines) + "\n"
 
-    for idx, item in enumerate(items, 1):
+    found_items = [x for x in items if not is_youtube_not_found(x)]
+    missing_yt = [x for x in items if is_youtube_not_found(x)]
+
+    for idx, item in enumerate(found_items, 1):
         artist = item.get("artist") or "Unknown Artist"
         title = item.get("title") or "Untitled"
+        resolved = item.get("resolved") or {}
+        platform = resolved.get("matchedPlatform")
+        badge = f" [{platform.replace('_', ' ').title()}]" if platform in ("beatport", "apple_music") else ""
         apple_url, beatport_url = build_search_urls(item)
         tag_str = format_tags(item.get("tags") or {})
-        lines.append(f"## {idx}. {artist} — {title}")
+        lines.append(f"## {idx}. {artist} — {title}{badge}")
         lines.append(f"- **ID:** `{item.get('id', '')}`")
         lines.append(f"- **Tags:** {tag_str}")
         if item.get("notes"):
             lines.append(f"- **Note:** {item['notes']}")
-        if apple_url:
-            lines.append(f"- **Apple Music:** {apple_url}")
-        if beatport_url:
-            lines.append(f"- **Beatport:** {beatport_url}")
+        if platform == "beatport" and resolved.get("beatportUrl"):
+            lines.append(f"- **Beatport:** {resolved['beatportUrl']}")
+        else:
+            if apple_url:
+                lines.append(f"- **Apple Music:** {apple_url}")
+            if beatport_url:
+                lines.append(f"- **Beatport:** {beatport_url}")
+        if item.get("sourceUrl") and is_youtube_source(item["sourceUrl"], item.get("sourceApp") or ""):
+            lines.append(f"- **YouTube:** {item['sourceUrl']}")
         lines.append("")
+
+    if missing_yt:
+        lines.append("## YouTube Songs Not Found (Beatport & Apple Music)")
+        lines.append("")
+        for idx, item in enumerate(missing_yt, 1):
+            artist = item.get("artist") or "Unknown Artist"
+            title = item.get("title") or "Untitled"
+            tag_str = format_tags(item.get("tags") or {})
+            lines.append(f"### {idx}. {artist} — {title}")
+            lines.append(f"- **ID:** `{item.get('id', '')}`")
+            lines.append(f"- **Tags:** {tag_str}")
+            if item.get("sourceUrl"):
+                lines.append(f"- **YouTube:** {item['sourceUrl']}")
+            if item.get("notes"):
+                lines.append(f"- **Note:** {item['notes']}")
+            lines.append("")
+
     return "\n".join(lines)
 
 
@@ -489,15 +691,18 @@ try png.write(to: URL(fileURLWithPath: outPath))
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sync DJ inbox tracks from iPhone to Mac.")
     parser.add_argument("--storage", choices=["gist", "icloud"], help="Override DJ_INBOX_STORAGE.")
-    parser.add_argument("--no-resolve", action="store_true", help="Skip Odesli song.link lookups.")
+    parser.add_argument("--no-resolve", action="store_true", help="Skip remote metadata/store lookups.")
     parser.add_argument("--dry-run", action="store_true", help="Print pending tracks without writing changes.")
     parser.add_argument("--open-apple-music", action="store_true", help="Open resolved Apple Music links in Music.app.")
+    parser.add_argument("--open-matches", action="store_true", help="Open Beatport matches in browser and Apple Music matches in Music.app.")
     parser.add_argument("--export-checklist", metavar="FILE", help="Write pending tracks to a Markdown checklist.")
+    parser.add_argument("--not-found-file", metavar="FILE", help="Path for YouTube songs not found on Beatport or Apple Music.")
     parser.add_argument("--mark-synced", nargs="+", metavar="ID", help="Mark one or more item IDs as synced (or ALL).")
     parser.add_argument("--show-qr", action="store_true", help="Open a temporary local QR code to pair iPhone Safari.")
     args = parser.parse_args(argv)
 
-    env_map = load_dotenv(Path(__file__).resolve().parent / ".env")
+    repo_dir = Path(__file__).resolve().parent
+    env_map = load_dotenv(repo_dir / ".env")
     if args.show_qr:
         return show_setup_qr(env_map)
 
@@ -526,16 +731,31 @@ def main(argv: list[str] | None = None) -> int:
     checklist = render_checklist(pending)
     print(checklist)
 
+    missing_yt = [x for x in pending if is_youtube_not_found(x)]
+    if missing_yt and not args.dry_run:
+        not_found_path = Path(args.not_found_file) if args.not_found_file else (repo_dir / DEFAULT_NOT_FOUND_FILE)
+        not_found_path.write_text(render_youtube_not_found(pending), encoding="utf-8")
+        print(f"Wrote {len(missing_yt)} unfound YouTube track(s) to {not_found_path}")
+
     if args.export_checklist:
         Path(args.export_checklist).write_text(checklist, encoding="utf-8")
         print(f"Wrote checklist to {args.export_checklist}")
 
-    if args.open_apple_music and pending:
+    if (args.open_apple_music or args.open_matches) and pending:
         playlist_name = get_setting("APPLE_MUSIC_PLAYLIST", env_map, "00 DJ Inbox")
-        ensure_apple_music_playlist(playlist_name)
+        opened_music = False
         for item in pending:
-            apple_url, _ = build_search_urls(item)
+            if is_youtube_not_found(item):
+                continue
+            resolved = item.get("resolved") or {}
+            if args.open_matches and resolved.get("matchedPlatform") == "beatport" and resolved.get("beatportUrl"):
+                subprocess.run(["open", resolved["beatportUrl"]], check=False)
+                continue
+            apple_url = resolved.get("appleMusicUrl") or (build_search_urls(item)[0] if not is_youtube_source(item.get("sourceUrl") or "", item.get("sourceApp") or "") else "")
             if apple_url:
+                if not opened_music:
+                    ensure_apple_music_playlist(playlist_name)
+                    opened_music = True
                 open_in_apple_music(apple_url)
 
     return 0

@@ -147,6 +147,58 @@ class DjSyncTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dj_sync.build_setup_url("https://example.github.io/dj-inbox-sync/", "", "ghp_x")
 
+    def test_parse_youtube_title_strips_noise_and_keeps_remix_info(self) -> None:
+        self.assertEqual(
+            dj_sync.parse_youtube_title("Fab Massimo - Replace It (Extended Mix) (Official Audio)", "Fab Massimo"),
+            ("Fab Massimo", "Replace It (Extended Mix)"),
+        )
+        self.assertEqual(
+            dj_sync.parse_youtube_title("Tum Hi Ho (Official Video)", "Arijit Singh - Topic"),
+            ("Arijit Singh", "Tum Hi Ho"),
+        )
+
+    def test_youtube_resolution_prefers_beatport_then_apple_music_then_not_found(self) -> None:
+        yt_item = {
+            "id": "yt1",
+            "sourceApp": "youtube",
+            "sourceUrl": "https://youtu.be/abc123",
+            "artist": "",
+            "title": "",
+            "resolved": {"appleMusicUrl": None, "beatportUrl": None},
+            "tags": {"rating": 3, "vibe": ["Groovy"]},
+            "status": "pending",
+        }
+        # 1. Found on Beatport first (does not fall back to Apple Music)
+        with mock.patch.object(dj_sync, "resolve_youtube_url", return_value={"artist": "Fab Massimo", "title": "Replace It"}), \
+             mock.patch.object(dj_sync, "search_beatport_track", return_value="https://www.beatport.com/track/replace-it/31212386"), \
+             mock.patch.object(dj_sync, "search_itunes_track") as m_itunes:
+            self.assertTrue(dj_sync.enrich_item(yt_item, fetch_remote=True))
+            m_itunes.assert_not_called()
+        self.assertEqual(yt_item["resolved"]["matchedPlatform"], "beatport")
+        self.assertEqual(yt_item["resolved"]["beatportUrl"], "https://www.beatport.com/track/replace-it/31212386")
+        self.assertFalse(dj_sync.is_youtube_not_found(yt_item))
+
+        # 2. Not on Beatport -> falls back to Apple Music
+        yt_am = dict(yt_item, id="yt2", artist="", title="", resolved={"appleMusicUrl": None, "beatportUrl": None})
+        with mock.patch.object(dj_sync, "resolve_youtube_url", return_value={"artist": "Arijit Singh", "title": "Tum Hi Ho"}), \
+             mock.patch.object(dj_sync, "search_beatport_track", return_value=None), \
+             mock.patch.object(dj_sync, "search_itunes_track", return_value={"appleMusicUrl": "https://music.apple.com/in/album/tum-hi-ho/1"}):
+            self.assertTrue(dj_sync.enrich_item(yt_am, fetch_remote=True))
+        self.assertEqual(yt_am["resolved"]["matchedPlatform"], "apple_music")
+        self.assertFalse(dj_sync.is_youtube_not_found(yt_am))
+
+        # 3. Not on Beatport or Apple Music -> flagged for YouTube Not Found list
+        yt_missing = dict(yt_item, id="yt3", artist="", title="", resolved={"appleMusicUrl": None, "beatportUrl": None})
+        with mock.patch.object(dj_sync, "resolve_youtube_url", return_value={"artist": "DJ Bootleg", "title": "Unreleased Flip"}), \
+             mock.patch.object(dj_sync, "search_beatport_track", return_value=None), \
+             mock.patch.object(dj_sync, "search_itunes_track", return_value={}):
+            self.assertTrue(dj_sync.enrich_item(yt_missing, fetch_remote=True))
+        self.assertTrue(dj_sync.is_youtube_not_found(yt_missing))
+        md = dj_sync.render_checklist([yt_item, yt_missing])
+        self.assertIn("[Beatport]", md)
+        self.assertIn("## YouTube Songs Not Found (Beatport & Apple Music)", md)
+        self.assertIn("DJ Bootleg — Unreleased Flip", dj_sync.render_youtube_not_found([yt_missing]))
+
 
 if __name__ == "__main__":
     unittest.main()

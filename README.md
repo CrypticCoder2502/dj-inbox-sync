@@ -15,8 +15,11 @@ cp .env.example .env
 # Pair iPhone Safari with a temporary local QR code (no typing; auto-deletes after Enter)
 python3 dj_sync.py --show-qr
 
-# Fetch pending tracks, resolve links via song.link, and print your tagging checklist
+# Fetch pending tracks (YouTube links check Beatport first, then Apple Music, and log misses to youtube-not-found.md)
 python3 dj_sync.py
+
+# Open Beatport matches in browser and Apple Music matches in Music.app
+python3 dj_sync.py --open-matches
 
 # Open resolved Apple Music links in Music.app and ensure "00 DJ Inbox" playlist exists
 python3 dj_sync.py --open-apple-music
