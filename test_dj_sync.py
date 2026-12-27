@@ -1,0 +1,129 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import dj_sync
+
+
+class DjSyncTests(unittest.TestCase):
+    def test_load_dotenv_ignores_comments_and_strips_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                '# comment\nDJ_INBOX_STORAGE=gist\nGITHUB_GIST_ID="abc123"\nEMPTY=\n',
+                encoding="utf-8",
+            )
+            parsed = dj_sync.load_dotenv(env_file)
+            self.assertEqual(parsed["DJ_INBOX_STORAGE"], "gist")
+            self.assertEqual(parsed["GITHUB_GIST_ID"], "abc123")
+            self.assertEqual(parsed["EMPTY"], "")
+
+    def test_icloud_store_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = dj_sync.ICloudStore(str(Path(tmp) / "sub" / "dj-inbox.json"))
+            self.assertEqual(store.load(), [])
+            sample = [{"id": "1", "title": "Move", "status": "pending"}]
+            store.save(sample)
+            self.assertEqual(store.load(), sample)
+
+    def test_parse_odesli_response_extracts_urls_and_metadata(self) -> None:
+        payload = {
+            "entityUniqueId": "SPOTIFY_SONG::1",
+            "entitiesByUniqueId": {
+                "SPOTIFY_SONG::1": {"artistName": "Adam Port", "title": "Move"}
+            },
+            "linksByPlatform": {
+                "appleMusic": {"url": "https://music.apple.com/us/album/move/123"},
+                "beatport": {"url": "https://www.beatport.com/track/move/456"},
+            },
+        }
+        out = dj_sync.parse_odesli_response(payload)
+        self.assertEqual(out["artist"], "Adam Port")
+        self.assertEqual(out["title"], "Move")
+        self.assertEqual(out["appleMusicUrl"], "https://music.apple.com/us/album/move/123")
+        self.assertEqual(out["beatportUrl"], "https://www.beatport.com/track/move/456")
+
+    def test_enrich_item_populates_missing_fields_from_odesli(self) -> None:
+        item = {
+            "id": "t1",
+            "sourceUrl": "https://open.spotify.com/track/xyz",
+            "artist": "",
+            "title": "",
+            "resolved": {"appleMusicUrl": None, "beatportUrl": None},
+            "tags": {"rating": 3, "vibe": ["Heavy"]},
+            "status": "pending",
+        }
+        fake = {
+            "appleMusicUrl": "https://music.apple.com/track/99",
+            "beatportUrl": None,
+            "artist": "Mau P",
+            "title": "Like I Like It",
+        }
+        with mock.patch.object(dj_sync, "resolve_with_odesli", return_value=fake):
+            changed = dj_sync.enrich_item(item, fetch_remote=True)
+        self.assertTrue(changed)
+        self.assertEqual(item["artist"], "Mau P")
+        self.assertEqual(item["title"], "Like I Like It")
+        self.assertEqual(item["resolved"]["appleMusicUrl"], "https://music.apple.com/track/99")
+
+    def test_mark_items_synced_filters_by_id_or_all(self) -> None:
+        items = [
+            {"id": "a", "status": "pending", "syncedAt": None},
+            {"id": "b", "status": "pending", "syncedAt": None},
+            {"id": "c", "status": "synced", "syncedAt": "2026-01-01T00:00:00Z"},
+        ]
+        count = dj_sync.mark_items_synced(items, {"a"})
+        self.assertEqual(count, 1)
+        self.assertEqual(items[0]["status"], "synced")
+        self.assertIsNotNone(items[0]["syncedAt"])
+        self.assertEqual(items[1]["status"], "pending")
+
+        count_all = dj_sync.mark_items_synced(items, None)
+        self.assertEqual(count_all, 1)
+        self.assertEqual(items[1]["status"], "synced")
+
+    def test_render_checklist_includes_tags_and_links(self) -> None:
+        items = [
+            {
+                "id": "x1",
+                "artist": "Panjabi MC",
+                "title": "Mundian To Bach Ke",
+                "resolved": {"appleMusicUrl": "https://music.apple.com/item/1", "beatportUrl": None},
+                "tags": {
+                    "rating": 4,
+                    "vibe": ["Heavy"],
+                    "situation": ["Mid Night"],
+                    "components": ["Vocal"],
+                    "extraPhase": ["Building"],
+                    "manualPlaylists": ["Bolly Techno"],
+                },
+                "notes": "Peak drop",
+                "status": "pending",
+            }
+        ]
+        md = dj_sync.render_checklist(items)
+        self.assertIn("Panjabi MC — Mundian To Bach Ke", md)
+        self.assertIn("4★", md)
+        self.assertIn("Playlist: Bolly Techno", md)
+        self.assertIn("https://music.apple.com/item/1", md)
+        self.assertIn("Peak drop", md)
+
+    def test_gist_store_load_and_save_payload(self) -> None:
+        store = dj_sync.GistStore("gist999", "tok_secret")
+        fake_get = mock.MagicMock()
+        fake_get.__enter__.return_value.read.return_value = json.dumps(
+            {"files": {"dj-inbox.json": {"content": '[{"id":"1","status":"pending"}]'}}}
+        ).encode("utf-8")
+
+        with mock.patch("urllib.request.urlopen", return_value=fake_get) as m_open:
+            loaded = store.load()
+            self.assertEqual(loaded, [{"id": "1", "status": "pending"}])
+            req = m_open.call_args[0][0]
+            self.assertEqual(req.get_method(), "GET")
+            self.assertEqual(req.headers["Authorization"], "Bearer tok_secret")
+
+
+if __name__ == "__main__":
+    unittest.main()

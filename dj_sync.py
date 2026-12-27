@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Sync tagged DJ tracks from GitHub Gist or iCloud Drive into Apple Music and Rekordbox."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+INBOX_FILENAME = "dj-inbox.json"
+DEFAULT_ICLOUD_PATH = "~/Library/Mobile Documents/com~apple~CloudDocs/DJ-Inbox/dj-inbox.json"
+ODESLI_ENDPOINT = "https://api.song.link/v1-alpha.1/links"
+
+
+def load_dotenv(env_path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        values[key] = val
+    return values
+
+
+def get_setting(key: str, env_map: dict[str, str], default: str = "") -> str:
+    return os.environ.get(key) or env_map.get(key) or default
+
+
+class InboxStore:
+    def load(self) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def save(self, items: list[dict[str, Any]]) -> None:
+        raise NotImplementedError
+
+
+class ICloudStore(InboxStore):
+    def __init__(self, path: str) -> None:
+        self.path = Path(path).expanduser()
+
+    def load(self) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        text = self.path.read_text(encoding="utf-8").strip()
+        if not text:
+            return []
+        data = json.loads(text)
+        return data if isinstance(data, list) else []
+
+    def save(self, items: list[dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(self.path)
+
+
+class GistStore(InboxStore):
+    def __init__(self, gist_id: str, token: str) -> None:
+        if not gist_id or not token:
+            raise ValueError("GITHUB_GIST_ID and GITHUB_GIST_TOKEN are required for gist storage.")
+        self.gist_id = gist_id
+        self.token = token
+        self.url = f"https://api.github.com/gists/{urllib.parse.quote(gist_id)}"
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self.token}",
+            "User-Agent": "dj-inbox-sync",
+        }
+
+    def load(self) -> list[dict[str, Any]]:
+        req = urllib.request.Request(self.url, headers=self._headers(), method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        files = payload.get("files") or {}
+        entry = files.get(INBOX_FILENAME)
+        if not entry or not (entry.get("content") or "").strip():
+            return []
+        data = json.loads(entry["content"])
+        return data if isinstance(data, list) else []
+
+    def save(self, items: list[dict[str, Any]]) -> None:
+        body = json.dumps(
+            {
+                "files": {
+                    INBOX_FILENAME: {
+                        "content": json.dumps(items, indent=2, ensure_ascii=False) + "\n"
+                    }
+                }
+            }
+        ).encode("utf-8")
+        headers = self._headers()
+        headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url, data=body, headers=headers, method="PATCH")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+
+
+def parse_odesli_response(data: dict[str, Any]) -> dict[str, str | None]:
+    links = data.get("linksByPlatform") or {}
+    apple_url = (links.get("appleMusic") or {}).get("url")
+    beatport_url = (links.get("beatport") or {}).get("url")
+
+    artist = None
+    title = None
+    entities = data.get("entitiesByUniqueId") or {}
+    primary_id = data.get("entityUniqueId")
+    primary = entities.get(primary_id) if primary_id else None
+    if not primary and entities:
+        primary = next(iter(entities.values()))
+    if isinstance(primary, dict):
+        artist = primary.get("artistName")
+        title = primary.get("title")
+
+    return {
+        "appleMusicUrl": apple_url,
+        "beatportUrl": beatport_url,
+        "artist": artist,
+        "title": title,
+    }
+
+
+def resolve_with_odesli(source_url: str, timeout: int = 10) -> dict[str, str | None]:
+    query = urllib.parse.urlencode({"url": source_url})
+    req = urllib.request.Request(
+        f"{ODESLI_ENDPOINT}?{query}",
+        headers={"User-Agent": "dj-inbox-sync"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return parse_odesli_response(data)
+
+
+def enrich_item(item: dict[str, Any], fetch_remote: bool = True) -> bool:
+    """Resolve missing streaming URLs and metadata. Returns True if item changed."""
+    changed = False
+    resolved = item.setdefault("resolved", {})
+    source_url = (item.get("sourceUrl") or "").strip()
+
+    if source_url and "music.apple.com" in source_url and not resolved.get("appleMusicUrl"):
+        resolved["appleMusicUrl"] = source_url
+        changed = True
+    if source_url and "beatport.com" in source_url and not resolved.get("beatportUrl"):
+        resolved["beatportUrl"] = source_url
+        changed = True
+
+    needs_lookup = bool(
+        fetch_remote
+        and source_url
+        and (not resolved.get("appleMusicUrl") or not item.get("artist") or not item.get("title"))
+    )
+    if needs_lookup:
+        try:
+            info = resolve_with_odesli(source_url)
+            if info.get("appleMusicUrl") and not resolved.get("appleMusicUrl"):
+                resolved["appleMusicUrl"] = info["appleMusicUrl"]
+                changed = True
+            if info.get("beatportUrl") and not resolved.get("beatportUrl"):
+                resolved["beatportUrl"] = info["beatportUrl"]
+                changed = True
+            if info.get("artist") and not item.get("artist"):
+                item["artist"] = info["artist"]
+                changed = True
+            if info.get("title") and not item.get("title"):
+                item["title"] = info["title"]
+                changed = True
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            print(f"  [warn] Odesli lookup skipped for {source_url}: {exc}", file=sys.stderr)
+
+    return changed
+
+
+def build_search_urls(item: dict[str, Any]) -> tuple[str, str]:
+    query = urllib.parse.quote(f"{item.get('artist') or ''} {item.get('title') or ''}".strip())
+    resolved = item.get("resolved") or {}
+    apple = resolved.get("appleMusicUrl") or (
+        f"https://music.apple.com/search?term={query}" if query else ""
+    )
+    beatport = resolved.get("beatportUrl") or (
+        f"https://www.beatport.com/search?q={query}" if query else ""
+    )
+    return apple, beatport
+
+
+def format_tags(tags: dict[str, Any]) -> str:
+    parts: list[str] = []
+    rating = tags.get("rating")
+    if rating:
+        parts.append(f"{rating}★")
+    for key, label in [
+        ("vibe", "Vibe"),
+        ("situation", "Situation"),
+        ("components", "Components"),
+        ("extraPhase", "Extra Phase"),
+        ("manualPlaylists", "Playlist"),
+    ]:
+        vals = tags.get(key) or []
+        if vals:
+            parts.append(f"{label}: {', '.join(vals)}")
+    return " | ".join(parts) if parts else "(no tags)"
+
+
+def render_checklist(items: list[dict[str, Any]]) -> str:
+    lines = ["# DJ Inbox Pending Checklist", ""]
+    if not items:
+        lines.append("No pending tracks.")
+        return "\n".join(lines) + "\n"
+
+    for idx, item in enumerate(items, 1):
+        artist = item.get("artist") or "Unknown Artist"
+        title = item.get("title") or "Untitled"
+        apple_url, beatport_url = build_search_urls(item)
+        tag_str = format_tags(item.get("tags") or {})
+        lines.append(f"## {idx}. {artist} — {title}")
+        lines.append(f"- **ID:** `{item.get('id', '')}`")
+        lines.append(f"- **Tags:** {tag_str}")
+        if item.get("notes"):
+            lines.append(f"- **Note:** {item['notes']}")
+        if apple_url:
+            lines.append(f"- **Apple Music:** {apple_url}")
+        if beatport_url:
+            lines.append(f"- **Beatport:** {beatport_url}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def open_in_apple_music(apple_url: str) -> None:
+    if not apple_url:
+        return
+    music_scheme = apple_url.replace("https://music.apple.com", "music://music.apple.com", 1)
+    subprocess.run(["open", music_scheme], check=False)
+
+
+def ensure_apple_music_playlist(playlist_name: str) -> bool:
+    escaped = playlist_name.replace('"', '\\"')
+    script = f'''
+tell application "Music"
+    if not (exists user playlist "{escaped}") then
+        make new user playlist with properties {{name:"{escaped}"}}
+    end if
+end tell
+'''
+    res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    return res.returncode == 0
+
+
+def build_store(env_map: dict[str, str], storage_override: str | None) -> InboxStore:
+    mode = (storage_override or get_setting("DJ_INBOX_STORAGE", env_map, "gist")).strip().lower()
+    if mode == "icloud":
+        path = get_setting("ICLOUD_INBOX_PATH", env_map, DEFAULT_ICLOUD_PATH)
+        return ICloudStore(path)
+    if mode == "gist":
+        return GistStore(
+            get_setting("GITHUB_GIST_ID", env_map),
+            get_setting("GITHUB_GIST_TOKEN", env_map),
+        )
+    raise ValueError(f"Unsupported DJ_INBOX_STORAGE value: {mode}")
+
+
+def mark_items_synced(items: list[dict[str, Any]], target_ids: set[str] | None) -> int:
+    now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    count = 0
+    for item in items:
+        if item.get("status") != "pending":
+            continue
+        if target_ids is None or item.get("id") in target_ids:
+            item["status"] = "synced"
+            item["syncedAt"] = now
+            count += 1
+    return count
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Sync DJ inbox tracks from iPhone to Mac.")
+    parser.add_argument("--storage", choices=["gist", "icloud"], help="Override DJ_INBOX_STORAGE.")
+    parser.add_argument("--no-resolve", action="store_true", help="Skip Odesli song.link lookups.")
+    parser.add_argument("--dry-run", action="store_true", help="Print pending tracks without writing changes.")
+    parser.add_argument("--open-apple-music", action="store_true", help="Open resolved Apple Music links in Music.app.")
+    parser.add_argument("--export-checklist", metavar="FILE", help="Write pending tracks to a Markdown checklist.")
+    parser.add_argument("--mark-synced", nargs="+", metavar="ID", help="Mark one or more item IDs as synced (or ALL).")
+    args = parser.parse_args(argv)
+
+    env_map = load_dotenv(Path(__file__).resolve().parent / ".env")
+    store = build_store(env_map, args.storage)
+    items = store.load()
+
+    if args.mark_synced:
+        targets = None if "ALL" in [x.upper() for x in args.mark_synced] else set(args.mark_synced)
+        updated = mark_items_synced(items, targets)
+        if not args.dry_run and updated > 0:
+            store.save(items)
+        print(f"Marked {updated} item(s) as synced.")
+        return 0
+
+    pending = [x for x in items if x.get("status") == "pending"]
+    any_changed = False
+    for item in pending:
+        if enrich_item(item, fetch_remote=not args.no_resolve):
+            any_changed = True
+
+    if any_changed and not args.dry_run:
+        store.save(items)
+
+    checklist = render_checklist(pending)
+    print(checklist)
+
+    if args.export_checklist:
+        Path(args.export_checklist).write_text(checklist, encoding="utf-8")
+        print(f"Wrote checklist to {args.export_checklist}")
+
+    if args.open_apple_music and pending:
+        playlist_name = get_setting("APPLE_MUSIC_PLAYLIST", env_map, "00 DJ Inbox")
+        ensure_apple_music_playlist(playlist_name)
+        for item in pending:
+            apple_url, _ = build_search_urls(item)
+            if apple_url:
+                open_in_apple_music(apple_url)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

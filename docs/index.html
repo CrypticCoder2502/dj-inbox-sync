@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#0d0f14">
+  <title>DJ Tag Inbox</title>
+  <style>
+    :root {
+      --bg: #0d0f14;
+      --card: #161a23;
+      --border: #262c3a;
+      --text: #eef1f7;
+      --muted: #8b95a8;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.22);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      padding: 12px 14px calc(20px + env(safe-area-inset-bottom));
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      max-width: 480px;
+      margin-inline: auto;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: 0.2px; }
+    .icon-btn {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 6px 10px;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .track-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      margin-bottom: 12px;
+    }
+    .track-box input {
+      width: 100%;
+      background: transparent;
+      border: none;
+      color: var(--text);
+      outline: none;
+      padding: 2px 0;
+    }
+    #title { font-size: 17px; font-weight: 700; }
+    #artist { font-size: 14px; color: var(--muted); margin-top: 2px; }
+    .meta-line {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .section { margin-bottom: 11px; }
+    .label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.7px;
+      color: var(--muted);
+      text-transform: uppercase;
+      margin-bottom: 6px;
+    }
+    .grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .grid.energy {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+    }
+    .chip {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+      text-align: center;
+    }
+    .chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    details {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 8px 10px;
+      margin-bottom: 12px;
+    }
+    summary {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      list-style: none;
+    }
+    summary::-webkit-details-marker { display: none; }
+    .more-body { margin-top: 10px; }
+    .field {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      color: var(--text);
+      padding: 9px 10px;
+      font-size: 14px;
+      margin-top: 4px;
+    }
+    .save-btn {
+      width: 100%;
+      background: var(--accent);
+      color: #ffffff;
+      border: none;
+      border-radius: 12px;
+      padding: 14px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .save-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .status {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      display: none;
+    }
+    .status.ok { display: block; background: rgba(34, 197, 94, 0.16); border: 1px solid var(--ok); }
+    .status.err { display: block; background: rgba(239, 68, 68, 0.16); border: 1px solid var(--err); }
+    .settings-panel {
+      background: var(--card);
+      border: 1px solid var(--warn);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 12px;
+      display: none;
+    }
+    .settings-panel.open { display: block; }
+    .row { display: flex; gap: 8px; margin-top: 10px; }
+    .btn-sec {
+      flex: 1;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>DJ Tag Inbox</h1>
+    <button id="toggle-settings" class="icon-btn" type="button" aria-label="Settings">Settings</button>
+  </header>
+
+  <section id="settings-panel" class="settings-panel">
+    <div class="label">GitHub Gist Connection (Stored Locally in Safari)</div>
+    <input id="cfg-gist-id" class="field" placeholder="Private Gist ID" autocomplete="off">
+    <input id="cfg-token" class="field" type="password" placeholder="Fine-grained GitHub Token (Gists only)" autocomplete="off">
+    <div class="row">
+      <button id="btn-save-cfg" class="btn-sec" type="button">Save Settings</button>
+      <button id="btn-test-cfg" class="btn-sec" type="button">Test Gist</button>
+    </div>
+    <div id="cfg-msg" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
+  </section>
+
+  <div class="track-box">
+    <input id="title" placeholder="Track Title" autocomplete="off">
+    <input id="artist" placeholder="Artist" autocomplete="off">
+    <div class="meta-line">
+      <span id="source-badge">Source: Manual</span>
+      <span id="url-badge"></span>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="label">Energy (Pick 1)</div>
+    <div class="grid energy" id="energy-group">
+      <button type="button" class="chip" data-energy="1">1★ Chill</button>
+      <button type="button" class="chip" data-energy="2">2★ Groove</button>
+      <button type="button" class="chip" data-energy="3">3★ Build</button>
+      <button type="button" class="chip" data-energy="4">4★ Peak</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="label">Vibe</div>
+    <div class="grid" data-group="vibe">
+      <button type="button" class="chip" data-val="Chill">Chill</button>
+      <button type="button" class="chip" data-val="Groovy">Groovy</button>
+      <button type="button" class="chip" data-val="Melodic">Melodic</button>
+      <button type="button" class="chip" data-val="Dark">Dark</button>
+      <button type="button" class="chip" data-val="Heavy">Heavy</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="label">Situation</div>
+    <div class="grid" data-group="situation">
+      <button type="button" class="chip" data-val="Lounge">Lounge</button>
+      <button type="button" class="chip" data-val="Sunset">Sunset</button>
+      <button type="button" class="chip" data-val="Mid Night">Mid Night</button>
+      <button type="button" class="chip" data-val="Sunrise/Afterhours">Sunrise/Afterhours</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="label">Components</div>
+    <div class="grid" data-group="components">
+      <button type="button" class="chip" data-val="Vocal">Vocal</button>
+      <button type="button" class="chip" data-val="Reset">Reset</button>
+      <button type="button" class="chip" data-val="Bassline">Bassline</button>
+      <button type="button" class="chip" data-val="Percussion">Percussion</button>
+    </div>
+  </div>
+
+  <details id="more-drawer">
+    <summary>+ More (Extra Phase, Bolly Techno, URL, Note)</summary>
+    <div class="more-body">
+      <div class="section">
+        <div class="label">Extra Phase (Bridge Track)</div>
+        <div class="grid" data-group="extraPhase">
+          <button type="button" class="chip" data-val="Warm-Up">Warm-Up</button>
+          <button type="button" class="chip" data-val="Groove">Groove</button>
+          <button type="button" class="chip" data-val="Building">Building</button>
+          <button type="button" class="chip" data-val="Peak">Peak</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="label">Manual Playlist</div>
+        <div class="grid" data-group="manualPlaylists">
+          <button type="button" class="chip" data-val="Bolly Techno">Bolly Techno</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="label">Source Link</div>
+        <input id="source-url" class="field" placeholder="https://..." autocomplete="off">
+      </div>
+
+      <div class="section" style="margin-bottom:2px;">
+        <div class="label">Note</div>
+        <input id="notes" class="field" placeholder="Optional DJ note" autocomplete="off">
+      </div>
+    </div>
+  </details>
+
+  <button id="btn-save" class="save-btn" type="button">SAVE TO INBOX</button>
+  <div id="status" class="status"></div>
+
+  <script>
+    const INBOX_FILE = "dj-inbox.json";
+    const KEY_GIST = "dj_inbox_gist_id";
+    const KEY_TOKEN = "dj_inbox_github_token";
+
+    const state = {
+      rating: null,
+      vibe: new Set(),
+      situation: new Set(),
+      components: new Set(),
+      extraPhase: new Set(),
+      manualPlaylists: new Set(),
+      sourceApp: "manual",
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function detectSource(url, explicitSource) {
+      if (explicitSource) return explicitSource.toLowerCase();
+      const u = (url || "").toLowerCase();
+      if (u.includes("music.apple.com")) return "apple_music";
+      if (u.includes("spotify.com")) return "spotify";
+      if (u.includes("beatport.com")) return "beatport";
+      if (u.includes("shazam.com")) return "shazam";
+      if (u.includes("instagram.com")) return "instagram";
+      if (u.includes("youtube.com") || u.includes("youtu.be")) return "youtube";
+      return "manual";
+    }
+
+    function parseShareText(rawText) {
+      const cleaned = (rawText || "").trim();
+      const urlMatch = cleaned.match(/https?:\/\/\S+/i);
+      const url = urlMatch ? urlMatch[0] : "";
+      const rest = cleaned.replace(/https?:\/\/\S+/gi, "").trim();
+      let artist = "";
+      let title = "";
+      if (rest.includes(" - ")) {
+        const parts = rest.split(" - ");
+        artist = parts[0].trim();
+        title = parts.slice(1).join(" - ").trim();
+      } else if (/\s+by\s+/i.test(rest)) {
+        const parts = rest.split(/\s+by\s+/i);
+        title = parts[0].trim();
+        artist = parts.slice(1).join(" by ").trim();
+      } else {
+        title = rest;
+      }
+      return { artist, title, url };
+    }
+
+    function loadQueryParams() {
+      const q = new URLSearchParams(window.location.search);
+      let artist = (q.get("artist") || "").trim();
+      let title = (q.get("title") || "").trim();
+      let url = (q.get("url") || "").trim();
+      const text = (q.get("text") || "").trim();
+
+      if (text) {
+        const parsed = parseShareText(text);
+        if (!url && parsed.url) url = parsed.url;
+        if (!artist && parsed.artist) artist = parsed.artist;
+        if (!title && parsed.title) title = parsed.title;
+      }
+
+      $("title").value = title;
+      $("artist").value = artist;
+      $("source-url").value = url;
+      state.sourceApp = detectSource(url, q.get("source"));
+      $("source-badge").textContent = "Source: " + state.sourceApp.replace("_", " ");
+      $("url-badge").textContent = url ? "Link attached" : "";
+    }
+
+    function loadConfig() {
+      const gistId = localStorage.getItem(KEY_GIST) || "";
+      const token = localStorage.getItem(KEY_TOKEN) || "";
+      $("cfg-gist-id").value = gistId;
+      $("cfg-token").value = token;
+      if (!gistId || !token) {
+        $("settings-panel").classList.add("open");
+      }
+    }
+
+    function showStatus(msg, isError) {
+      const el = $("status");
+      el.textContent = msg;
+      el.className = "status " + (isError ? "err" : "ok");
+    }
+
+    async function fetchInbox(gistId, token) {
+      const res = await fetch("https://api.github.com/gists/" + encodeURIComponent(gistId), {
+        headers: {
+          "Accept": "application/vnd.github+json",
+          "Authorization": "Bearer " + token,
+        },
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        throw new Error("GitHub Gist read failed (" + res.status + ")");
+      }
+      const data = await res.json();
+      const file = data.files && data.files[INBOX_FILE];
+      if (!file || !file.content || !file.content.trim()) {
+        return [];
+      }
+      const parsed = JSON.parse(file.content);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+
+    async function saveInbox(gistId, token, items) {
+      const res = await fetch("https://api.github.com/gists/" + encodeURIComponent(gistId), {
+        method: "PATCH",
+        headers: {
+          "Accept": "application/vnd.github+json",
+          "Authorization": "Bearer " + token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          files: {
+            [INBOX_FILE]: {
+              content: JSON.stringify(items, null, 2) + "\n",
+            },
+          },
+        }),
+      });
+      if (!res.ok) {
+        throw new Error("GitHub Gist write failed (" + res.status + ")");
+      }
+    }
+
+    function makeRecord() {
+      const now = new Date().toISOString();
+      const rand = Math.random().toString(36).slice(2, 8);
+      const url = $("source-url").value.trim();
+      return {
+        id: now + "-" + rand,
+        capturedAt: now,
+        sourceApp: state.sourceApp,
+        sourceUrl: url || null,
+        artist: $("artist").value.trim(),
+        title: $("title").value.trim(),
+        resolved: {
+          appleMusicUrl: url.includes("music.apple.com") ? url : null,
+          beatportUrl: url.includes("beatport.com") ? url : null,
+        },
+        tags: {
+          rating: state.rating,
+          vibe: Array.from(state.vibe),
+          situation: Array.from(state.situation),
+          components: Array.from(state.components),
+          extraPhase: Array.from(state.extraPhase),
+          manualPlaylists: Array.from(state.manualPlaylists),
+        },
+        notes: $("notes").value.trim() || null,
+        status: "pending",
+        syncedAt: null,
+      };
+    }
+
+    function resetSelection() {
+      state.rating = null;
+      ["vibe", "situation", "components", "extraPhase", "manualPlaylists"].forEach((k) => state[k].clear());
+      document.querySelectorAll(".chip.active").forEach((c) => c.classList.remove("active"));
+      $("title").value = "";
+      $("artist").value = "";
+      $("source-url").value = "";
+      $("notes").value = "";
+      $("source-badge").textContent = "Source: manual";
+      $("url-badge").textContent = "";
+    }
+
+    // Energy single-select
+    $("energy-group").addEventListener("click", (e) => {
+      const btn = e.target.closest(".chip");
+      if (!btn) return;
+      const val = Number(btn.dataset.energy);
+      const wasActive = state.rating === val;
+      document.querySelectorAll("#energy-group .chip").forEach((c) => c.classList.remove("active"));
+      if (wasActive) {
+        state.rating = null;
+      } else {
+        state.rating = val;
+        btn.classList.add("active");
+      }
+    });
+
+    // Multi-select tag groups
+    document.querySelectorAll("[data-group]").forEach((container) => {
+      const group = container.dataset.group;
+      container.addEventListener("click", (e) => {
+        const btn = e.target.closest(".chip");
+        if (!btn) return;
+        const val = btn.dataset.val;
+        if (state[group].has(val)) {
+          state[group].delete(val);
+          btn.classList.remove("active");
+        } else {
+          state[group].add(val);
+          btn.classList.add("active");
+        }
+      });
+    });
+
+    $("toggle-settings").addEventListener("click", () => {
+      $("settings-panel").classList.toggle("open");
+    });
+
+    $("btn-save-cfg").addEventListener("click", () => {
+      localStorage.setItem(KEY_GIST, $("cfg-gist-id").value.trim());
+      localStorage.setItem(KEY_TOKEN, $("cfg-token").value.trim());
+      $("cfg-msg").textContent = "Saved in Safari localStorage.";
+    });
+
+    $("btn-test-cfg").addEventListener("click", async () => {
+      const gistId = $("cfg-gist-id").value.trim();
+      const token = $("cfg-token").value.trim();
+      if (!gistId || !token) {
+        $("cfg-msg").textContent = "Enter both Gist ID and token first.";
+        return;
+      }
+      $("cfg-msg").textContent = "Checking Gist...";
+      try {
+        const items = await fetchInbox(gistId, token);
+        const pending = items.filter((x) => x.status === "pending").length;
+        $("cfg-msg").textContent = "Connected. " + pending + " pending (" + items.length + " total).";
+      } catch (err) {
+        $("cfg-msg").textContent = err.message;
+      }
+    });
+
+    $("btn-save").addEventListener("click", async () => {
+      const gistId = (localStorage.getItem(KEY_GIST) || $("cfg-gist-id").value).trim();
+      const token = (localStorage.getItem(KEY_TOKEN) || $("cfg-token").value).trim();
+      if (!gistId || !token) {
+        $("settings-panel").classList.add("open");
+        showStatus("Add your Gist ID and token in Settings first.", true);
+        return;
+      }
+
+      const record = makeRecord();
+      if (!record.title && !record.sourceUrl) {
+        showStatus("Enter a Track Title or Source Link before saving.", true);
+        return;
+      }
+
+      const btn = $("btn-save");
+      btn.disabled = true;
+      btn.textContent = "SAVING...";
+      try {
+        const items = await fetchInbox(gistId, token);
+        items.push(record);
+        await saveInbox(gistId, token, items);
+        const pending = items.filter((x) => x.status === "pending").length;
+        const label = record.title || record.sourceUrl;
+        showStatus("Saved \"" + label + "\". " + pending + " pending in inbox.", false);
+        resetSelection();
+      } catch (err) {
+        showStatus(err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "SAVE TO INBOX";
+      }
+    });
+
+    loadConfig();
+    loadQueryParams();
+  </script>
+</body>
+</html>
