@@ -364,14 +364,30 @@
       el.className = "status " + (isError ? "err" : "ok");
     }
 
+    function cleanGistId(raw) {
+      const trimmed = (raw || "").trim().replace(/\/+$/, "");
+      if (trimmed.includes("/")) {
+        return trimmed.split("/").pop().replace(/[^a-fA-F0-9]/g, "");
+      }
+      return trimmed.replace(/[^a-fA-F0-9]/g, "");
+    }
+
+    function cleanToken(raw) {
+      return (raw || "").replace(/[^\x21-\x7E]/g, "");
+    }
+
     async function fetchInbox(gistId, token) {
-      const res = await fetch("https://api.github.com/gists/" + encodeURIComponent(gistId), {
-        headers: {
-          "Accept": "application/vnd.github+json",
-          "Authorization": "Bearer " + token,
-        },
-        cache: "no-store",
-      });
+      const cleanId = cleanGistId(gistId);
+      const cleanTok = cleanToken(token);
+      const res = await fetch(
+        "https://api.github.com/gists/" + encodeURIComponent(cleanId) + "?t=" + Date.now(),
+        {
+          headers: {
+            "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer " + cleanTok,
+          },
+        }
+      );
       if (!res.ok) {
         throw new Error("GitHub Gist read failed (" + res.status + ")");
       }
@@ -385,11 +401,13 @@
     }
 
     async function saveInbox(gistId, token, items) {
-      const res = await fetch("https://api.github.com/gists/" + encodeURIComponent(gistId), {
+      const cleanId = cleanGistId(gistId);
+      const cleanTok = cleanToken(token);
+      const res = await fetch("https://api.github.com/gists/" + encodeURIComponent(cleanId), {
         method: "PATCH",
         headers: {
           "Accept": "application/vnd.github+json",
-          "Authorization": "Bearer " + token,
+          "Authorization": "Bearer " + cleanTok,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
@@ -483,14 +501,20 @@
     });
 
     $("btn-save-cfg").addEventListener("click", () => {
-      localStorage.setItem(KEY_GIST, $("cfg-gist-id").value.trim());
-      localStorage.setItem(KEY_TOKEN, $("cfg-token").value.trim());
+      const cleanId = cleanGistId($("cfg-gist-id").value);
+      const cleanTok = cleanToken($("cfg-token").value);
+      $("cfg-gist-id").value = cleanId;
+      $("cfg-token").value = cleanTok;
+      localStorage.setItem(KEY_GIST, cleanId);
+      localStorage.setItem(KEY_TOKEN, cleanTok);
       $("cfg-msg").textContent = "Saved in Safari localStorage.";
     });
 
     $("btn-test-cfg").addEventListener("click", async () => {
-      const gistId = $("cfg-gist-id").value.trim();
-      const token = $("cfg-token").value.trim();
+      const gistId = cleanGistId($("cfg-gist-id").value);
+      const token = cleanToken($("cfg-token").value);
+      $("cfg-gist-id").value = gistId;
+      $("cfg-token").value = token;
       if (!gistId || !token) {
         $("cfg-msg").textContent = "Enter both Gist ID and token first.";
         return;
@@ -501,7 +525,7 @@
         const pending = items.filter((x) => x.status === "pending").length;
         $("cfg-msg").textContent = "Connected. " + pending + " pending (" + items.length + " total).";
       } catch (err) {
-        $("cfg-msg").textContent = err.message;
+        $("cfg-msg").textContent = (err.name || "Error") + ": " + err.message;
       }
     });
 
