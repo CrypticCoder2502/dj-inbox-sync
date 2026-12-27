@@ -9,13 +9,17 @@ No USB-C cable or Xcode install is needed. Follow these steps once on your perso
    - Filename: `dj-inbox.json`
    - Content: `[]`
    - Copy the **Gist ID** from the URL (`https://gist.github.com/<user>/<GIST_ID>`).
-3. Create a **Fine-grained Personal Access Token** (`GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens`):
-   - Enable **Gists: Read and write** only. Leave all other permissions off.
-   - Copy the token.
+3. Create a **Classic Personal Access Token** (`GitHub → Settings → Developer settings → Personal access tokens → Tokens (classic)`):
+   - Check **only `gist`**. Leave all other scopes off.
+   - Copy the `ghp_...` token into `.env` on your Mac (`GITHUB_GIST_TOKEN=`).
 4. Push this repo to your personal GitHub and enable **Settings → Pages → Deploy from branch (`main`, `/docs`)**.
    - Your mobile Tag Page URL is `https://crypticcoder2502.github.io/dj-inbox-sync/`.
-5. Open that URL once in **iPhone Safari** (do not add it as a standalone Home Screen app, because Safari and standalone web apps do not share `localStorage`).
-6. Enter your **Gist ID** (`673185a42858b7da385917b9dcd5b342`) and **Token** in Settings, tap **Save Settings**, and tap **Test Gist**.
+5. Pair iPhone Safari with one scan (no manual token typing):
+   - Run `python3 dj_sync.py --show-qr` on your Mac.
+   - Point your iPhone Camera at the QR code in Preview and tap the Safari link.
+   - Safari reads the local `#setup=` fragment (never sent to GitHub's servers), saves both values in `localStorage`, strips `#setup=` from the URL bar, and runs **Test Gist** automatically.
+   - Press **Enter** in your Mac terminal to delete the temporary QR image.
+   - Do not add the page as a standalone Home Screen web app, because Safari and standalone web apps do not share `localStorage`.
 
 ## Shortcut 1: Share Sheet ("Tag for DJ")
 

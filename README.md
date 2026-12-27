@@ -12,6 +12,9 @@ Lightweight iPhone-to-Rekordbox track capture and tagging workflow.
 cp .env.example .env
 # Edit .env and fill in GITHUB_GIST_ID and GITHUB_GIST_TOKEN
 
+# Pair iPhone Safari with a temporary local QR code (no typing; auto-deletes after Enter)
+python3 dj_sync.py --show-qr
+
 # Fetch pending tracks, resolve links via song.link, and print your tagging checklist
 python3 dj_sync.py
 

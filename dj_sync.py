@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -17,6 +18,7 @@ from typing import Any
 
 INBOX_FILENAME = "dj-inbox.json"
 DEFAULT_ICLOUD_PATH = "~/Library/Mobile Documents/com~apple~CloudDocs/DJ-Inbox/dj-inbox.json"
+DEFAULT_PAGE_URL = "https://crypticcoder2502.github.io/dj-inbox-sync/"
 ODESLI_ENDPOINT = "https://api.song.link/v1-alpha.1/links"
 
 
@@ -284,6 +286,87 @@ def mark_items_synced(items: list[dict[str, Any]], target_ids: set[str] | None) 
     return count
 
 
+def build_setup_url(page_url: str, gist_id: str, token: str) -> str:
+    gid = gist_id.strip()
+    tok = token.strip()
+    if not gid or not tok:
+        raise ValueError("GITHUB_GIST_ID and GITHUB_GIST_TOKEN are required in .env.")
+    base = page_url.strip().split("#", 1)[0].split("?", 1)[0]
+    query = urllib.parse.urlencode({"g": gid, "t": tok})
+    return f"{base}#setup={query}"
+
+
+def show_setup_qr(env_map: dict[str, str]) -> int:
+    page_url = get_setting("DJ_INBOX_PAGE_URL", env_map, DEFAULT_PAGE_URL)
+    gist_id = get_setting("GITHUB_GIST_ID", env_map)
+    token = get_setting("GITHUB_GIST_TOKEN", env_map)
+    setup_url = build_setup_url(page_url, gist_id, token)
+
+    swift_code = r"""
+import Foundation
+import CoreImage
+import AppKit
+
+let outPath = CommandLine.arguments[1]
+let inputData = FileHandle.standardInput.readDataToEndOfFile()
+guard let raw = String(data: inputData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+      let data = raw.data(using: .utf8),
+      let filter = CIFilter(name: "CIQRCodeGenerator") else {
+    fputs("Failed to initialize QR filter.\n", stderr)
+    exit(1)
+}
+filter.setValue(data, forKey: "inputMessage")
+filter.setValue("M", forKey: "inputCorrectionLevel")
+guard let output = filter.outputImage else { exit(1) }
+
+let scaled = output.transformed(by: CGAffineTransform(scaleX: 12.0, y: 12.0))
+let pad: CGFloat = 48.0
+let extent = scaled.extent
+let totalSize = CGSize(width: extent.width + pad * 2, height: extent.height + pad * 2)
+
+let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil,
+    pixelsWide: Int(totalSize.width),
+    pixelsHigh: Int(totalSize.height),
+    bitsPerSample: 8,
+    samplesPerPixel: 4,
+    hasAlpha: true,
+    isPlanar: false,
+    colorSpaceName: .deviceRGB,
+    bytesPerRow: 0,
+    bitsPerPixel: 0
+)!
+NSGraphicsContext.saveGraphicsState()
+NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+NSColor.white.setFill()
+NSRect(origin: .zero, size: totalSize).fill()
+let ciCtx = CIContext(cgContext: NSGraphicsContext.current!.cgContext, options: nil)
+ciCtx.draw(scaled, in: CGRect(x: pad, y: pad, width: extent.width, height: extent.height), from: extent)
+NSGraphicsContext.restoreGraphicsState()
+
+guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+try png.write(to: URL(fileURLWithPath: outPath))
+"""
+    with tempfile.TemporaryDirectory(prefix="dj-inbox-qr-") as tmp:
+        qr_path = Path(tmp) / "setup-qr.png"
+        res = subprocess.run(
+            ["swift", "-", str(qr_path)],
+            input=setup_url,
+            text=True,
+            capture_output=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"QR generation failed: {res.stderr.strip()}")
+        subprocess.run(["open", str(qr_path)], check=False)
+        print("QR code opened in Preview. Scan it with your iPhone Camera and tap the Safari link.")
+        try:
+            input("Press Enter after iPhone Safari shows Connected to delete the temporary QR image...")
+        except EOFError:
+            pass
+    print("Temporary QR image deleted.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sync DJ inbox tracks from iPhone to Mac.")
     parser.add_argument("--storage", choices=["gist", "icloud"], help="Override DJ_INBOX_STORAGE.")
@@ -292,9 +375,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--open-apple-music", action="store_true", help="Open resolved Apple Music links in Music.app.")
     parser.add_argument("--export-checklist", metavar="FILE", help="Write pending tracks to a Markdown checklist.")
     parser.add_argument("--mark-synced", nargs="+", metavar="ID", help="Mark one or more item IDs as synced (or ALL).")
+    parser.add_argument("--show-qr", action="store_true", help="Open a temporary local QR code to pair iPhone Safari.")
     args = parser.parse_args(argv)
 
     env_map = load_dotenv(Path(__file__).resolve().parent / ".env")
+    if args.show_qr:
+        return show_setup_qr(env_map)
+
     store = build_store(env_map, args.storage)
     items = store.load()
 

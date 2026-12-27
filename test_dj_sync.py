@@ -124,6 +124,19 @@ class DjSyncTests(unittest.TestCase):
             self.assertEqual(req.get_method(), "GET")
             self.assertEqual(req.headers["Authorization"], "Bearer tok_secret")
 
+    def test_build_setup_url_uses_client_side_hash_fragment(self) -> None:
+        url = dj_sync.build_setup_url(
+            "https://example.github.io/dj-inbox-sync/?old=1#frag",
+            "673185a42858b7da385917b9dcd5b342",
+            "ghp_exampletoken1234567890",
+        )
+        self.assertEqual(
+            url,
+            "https://example.github.io/dj-inbox-sync/#setup=g=673185a42858b7da385917b9dcd5b342&t=ghp_exampletoken1234567890",
+        )
+        with self.assertRaises(ValueError):
+            dj_sync.build_setup_url("https://example.github.io/dj-inbox-sync/", "", "ghp_x")
+
 
 if __name__ == "__main__":
     unittest.main()
