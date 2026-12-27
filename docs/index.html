@@ -183,7 +183,7 @@
   <section id="settings-panel" class="settings-panel">
     <div class="label">GitHub Gist Connection (Stored Locally in Safari)</div>
     <input id="cfg-gist-id" class="field" placeholder="Private Gist ID" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
-    <input id="cfg-token" class="field" type="text" placeholder="Fine-grained GitHub Token (github_pat_...)" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+    <input id="cfg-token" class="field" type="text" placeholder="GitHub Classic Token (ghp_...)" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
     <div class="row">
       <button id="btn-save-cfg" class="btn-sec" type="button">Save Settings</button>
       <button id="btn-test-cfg" class="btn-sec" type="button">Test Gist</button>
@@ -365,15 +365,33 @@
     }
 
     function cleanGistId(raw) {
-      const trimmed = (raw || "").trim().replace(/\/+$/, "");
-      if (trimmed.includes("/")) {
-        return trimmed.split("/").pop().replace(/[^a-fA-F0-9]/g, "");
-      }
-      return trimmed.replace(/[^a-fA-F0-9]/g, "");
+      const s = (raw || "")
+        .trim()
+        .replace(/^GITHUB_GIST_ID\s*=\s*/i, "")
+        .replace(/^["']|["']$/g, "")
+        .split(/[?#]/)[0]
+        .replace(/\/+$/, "");
+      const last = s.includes("/") ? s.split("/").pop() : s;
+      const hexMatch = last.match(/[a-fA-F0-9]{20,40}/);
+      return hexMatch ? hexMatch[0] : last.replace(/[^a-fA-F0-9]/g, "");
     }
 
     function cleanToken(raw) {
-      return (raw || "").replace(/[^\x21-\x7E]/g, "");
+      return (raw || "")
+        .trim()
+        .replace(/^GITHUB_GIST_TOKEN\s*=\s*/i, "")
+        .replace(/^["']|["']$/g, "")
+        .replace(/[^\x21-\x7E]/g, "");
+    }
+
+    async function formatGitHubError(action, res, cleanId, cleanTok) {
+      let detail = "";
+      try {
+        const errJson = await res.json();
+        if (errJson && errJson.message) detail = ": " + errJson.message;
+      } catch (_) {}
+      const prefix = cleanTok.slice(0, 4);
+      return "GitHub Gist " + action + " failed (" + res.status + detail + " | id=" + cleanId.length + "c, tok=" + prefix + ".." + cleanTok.length + "c)";
     }
 
     async function fetchInbox(gistId, token) {
@@ -389,7 +407,7 @@
         }
       );
       if (!res.ok) {
-        throw new Error("GitHub Gist read failed (" + res.status + ")");
+        throw new Error(await formatGitHubError("read", res, cleanId, cleanTok));
       }
       const data = await res.json();
       const file = data.files && data.files[INBOX_FILE];
@@ -419,7 +437,7 @@
         }),
       });
       if (!res.ok) {
-        throw new Error("GitHub Gist write failed (" + res.status + ")");
+        throw new Error(await formatGitHubError("write", res, cleanId, cleanTok));
       }
     }
 
