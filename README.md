@@ -15,14 +15,17 @@ cp .env.example .env
 # Pair iPhone Safari with a temporary local QR code (no typing; auto-deletes after Enter)
 python3 dj_sync.py --show-qr
 
-# Fetch pending tracks (YouTube links check Beatport first, then Apple Music, and log misses to youtube-not-found.md)
-python3 dj_sync.py
+# One-time Beatport OAuth login (password is never saved; OAuth token stored in gitignored .beatport-token.json)
+dj-sync --beatport-login
 
-# Open Beatport matches in browser and Apple Music matches in Music.app
-python3 dj_sync.py --open-matches
+# Fetch pending tracks (Beatport first -> Apple Music second -> not-found.md) and sync Beatport hits to Beatport '00 DJ Inbox'
+dj-sync --sync-playlists
 
-# Open resolved Apple Music links in Music.app and ensure "00 DJ Inbox" playlist exists
-python3 dj_sync.py --open-apple-music
+# Re-check existing pending tracks against Beatport and sync Beatport '00 DJ Inbox'
+dj-sync --recheck-beatport --sync-playlists
+
+# Open Beatport matches in browser and Apple Music fallbacks in Music.app
+dj-sync --open-matches
 
 # Mark synced items once tagged in Rekordbox
 python3 dj_sync.py --mark-synced <ITEM_ID>

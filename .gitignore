@@ -1,7 +1,9 @@
 .env
+.beatport-token.json
 __pycache__/
 *.pyc
 .DS_Store
 dj-inbox.local.json
 checklist-*.md
 youtube-not-found.md
+not-found.md

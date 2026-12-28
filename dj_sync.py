@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import html
+import http.cookiejar
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,7 +25,10 @@ INBOX_FILENAME = "dj-inbox.json"
 DEFAULT_ICLOUD_PATH = "~/Library/Mobile Documents/com~apple~CloudDocs/DJ-Inbox/dj-inbox.json"
 DEFAULT_PAGE_URL = "https://crypticcoder2502.github.io/dj-inbox-sync/"
 DEFAULT_ITUNES_COUNTRY = "in"
-DEFAULT_NOT_FOUND_FILE = "youtube-not-found.md"
+DEFAULT_NOT_FOUND_FILE = "not-found.md"
+DEFAULT_BEATPORT_TOKEN_FILE = ".beatport-token.json"
+BEATPORT_API_BASE = "https://api.beatport.com/v4"
+BEATPORT_REDIRECT_URI = "https://api.beatport.com/v4/auth/o/post-message/"
 ODESLI_ENDPOINT = "https://api.song.link/v1-alpha.1/links"
 
 _YOUTUBE_NOISE_RE = re.compile(
@@ -263,32 +269,273 @@ def resolve_youtube_url(source_url: str, timeout: int = 10) -> dict[str, str | N
     return {"artist": artist or None, "title": title or None}
 
 
-def search_beatport_track(artist: str, title: str, timeout: int = 10) -> str | None:
-    terms = []
-    if artist.strip():
-        terms.append(f'"{artist.strip()}"')
-    if title.strip():
-        terms.append(f'"{title.strip()}"')
-    if not terms:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-    query = urllib.parse.urlencode({"q": f"site:beatport.com/track {' '.join(terms)}"})
-    req = urllib.request.Request(
-        "https://lite.duckduckgo.com/lite/",
-        data=query.encode("utf-8"),
-        headers={
-            "User-Agent": "Mozilla/5.0",
-            "Content-Type": "application/x-www-form-urlencoded",
-        },
-    )
+
+
+def fetch_beatport_client_id(timeout: int = 15) -> str:
+    req = urllib.request.Request(f"{BEATPORT_API_BASE}/docs/", headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = urllib.parse.unquote(resp.read().decode("utf-8", "ignore"))
-    matches = list(dict.fromkeys(re.findall(r"https?://(?:www\.)?beatport\.com/track/([a-zA-Z0-9_-]+)/(\d+)", body)))
-    q_title = _normalize_tokens(title)
-    for slug, track_id in matches:
-        slug_tokens = _normalize_tokens(slug.replace("-", " "))
-        if not q_title or (len(q_title & slug_tokens) / len(q_title)) >= 0.5:
-            return f"https://www.beatport.com/track/{slug}/{track_id}"
-    return None
+        docs_html = resp.read().decode("utf-8", "ignore")
+    for src in re.findall(r'src="([^"]+\.js[^"]*)"', docs_html):
+        js_url = src if src.startswith("http") else f"https://api.beatport.com{src}"
+        js_req = urllib.request.Request(js_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(js_req, timeout=timeout) as js_resp:
+            js_text = js_resp.read().decode("utf-8", "ignore")
+        match = re.search(r'API_CLIENT_ID\s*[:=]\s*["\']([^"\']+)["\']', js_text)
+        if match:
+            return match.group(1)
+    raise RuntimeError("Could not locate Beatport docs API_CLIENT_ID.")
+
+
+def pick_best_beatport_track(
+    artist: str, title: str, candidates: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    req_tokens = _normalize_tokens(title)
+    remix_markers = {"remix", "edit", "vip", "dub", "bootleg", "rework"}
+    wants_remix = bool(req_tokens & remix_markers)
+
+    best: tuple[float, dict[str, Any]] | None = None
+    for cand in candidates:
+        tid = cand.get("id")
+        slug = cand.get("slug") or ""
+        name = (cand.get("name") or "").strip()
+        mix_name = (cand.get("mix_name") or "").strip()
+        artists = [a.get("name", "").strip() for a in (cand.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+        remixers = [a.get("name", "").strip() for a in (cand.get("remixers") or []) if isinstance(a, dict) and a.get("name")]
+        artist_str = ", ".join(artists)
+        all_artists = " ".join(artists + remixers)
+        combined_title = f"{name} ({mix_name})" if mix_name else name
+
+        if not tid or not is_track_match(artist, title, all_artists, combined_title):
+            continue
+
+        score = 0.0
+        mix_low = mix_name.lower()
+        cand_tokens = _normalize_tokens(combined_title)
+        if req_tokens:
+            score += 2.0 * (len(req_tokens & cand_tokens) / len(req_tokens))
+        if wants_remix:
+            if _normalize_tokens(mix_name) & req_tokens:
+                score += 4.0
+        else:
+            if "extended" in mix_low:
+                score += 3.0
+            elif "original" in mix_low or "club" in mix_low:
+                score += 2.0
+            elif "radio" in mix_low:
+                score -= 1.0
+            if any(bad in mix_low for bad in ("acapella", "instrumental")):
+                score -= 2.0
+
+        info = {
+            "beatportTrackId": int(tid),
+            "beatportUrl": f"https://www.beatport.com/track/{slug or 'track'}/{tid}",
+            "beatportMixName": mix_name or None,
+            "artist": artist_str or None,
+            "title": combined_title if (mix_name and mix_name.lower() not in name.lower()) else name,
+        }
+        if best is None or score > best[0]:
+            best = (score, info)
+
+    return best[1] if best else None
+
+
+class BeatportClient:
+    def __init__(self, token_path: Path, token_data: dict[str, Any] | None = None):
+        self.token_path = token_path
+        self.token_data = token_data or self._load_token()
+
+    def _load_token(self) -> dict[str, Any]:
+        if not self.token_path.is_file():
+            return {}
+        try:
+            return json.loads(self.token_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_token(self, data: dict[str, Any]) -> None:
+        self.token_data = data
+        self.token_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(self.token_path, 0o600)
+        except OSError:
+            pass
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.token_data.get("access_token") or self.token_data.get("refresh_token"))
+
+    def login(self, username: str, password: str, timeout: int = 15) -> dict[str, Any]:
+        client_id = fetch_beatport_client_id(timeout=timeout)
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar),
+            _NoRedirectHandler(),
+        )
+        login_req = urllib.request.Request(
+            f"{BEATPORT_API_BASE}/auth/login/",
+            data=json.dumps({"username": username, "password": password}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+            method="POST",
+        )
+        with opener.open(login_req, timeout=timeout) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"Beatport login failed (HTTP {resp.status}).")
+
+        auth_query = urllib.parse.urlencode(
+            {
+                "response_type": "code",
+                "client_id": client_id,
+                "redirect_uri": BEATPORT_REDIRECT_URI,
+            }
+        )
+        auth_req = urllib.request.Request(
+            f"{BEATPORT_API_BASE}/auth/o/authorize/?{auth_query}",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        location = ""
+        try:
+            with opener.open(auth_req, timeout=timeout) as resp:
+                location = resp.headers.get("Location") or ""
+        except urllib.error.HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308):
+                location = exc.headers.get("Location") or ""
+            else:
+                raise RuntimeError(f"Beatport OAuth authorize failed (HTTP {exc.code}).") from exc
+
+        code = (urllib.parse.parse_qs(urllib.parse.urlparse(location).query).get("code") or [None])[0]
+        if not code:
+            raise RuntimeError("Beatport login did not return an OAuth authorization code. Check credentials.")
+
+        token_body = urllib.parse.urlencode(
+            {
+                "code": code,
+                "grant_type": "authorization_code",
+                "redirect_uri": BEATPORT_REDIRECT_URI,
+                "client_id": client_id,
+            }
+        ).encode("utf-8")
+        token_req = urllib.request.Request(
+            f"{BEATPORT_API_BASE}/auth/o/token/",
+            data=token_body,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(token_req, timeout=timeout) as resp:
+            tok = json.loads(resp.read().decode("utf-8"))
+
+        saved = {
+            "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token", ""),
+            "expires_at": int(time.time()) + int(tok.get("expires_in", 36000)) - 120,
+            "client_id": client_id,
+        }
+        self._save_token(saved)
+        return saved
+
+    def refresh(self, timeout: int = 15) -> str:
+        rt = self.token_data.get("refresh_token")
+        cid = self.token_data.get("client_id") or fetch_beatport_client_id(timeout=timeout)
+        if not rt:
+            raise RuntimeError("Beatport token expired and no refresh_token is saved. Run dj-sync --beatport-login.")
+        body = urllib.parse.urlencode(
+            {
+                "grant_type": "refresh_token",
+                "refresh_token": rt,
+                "client_id": cid,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{BEATPORT_API_BASE}/auth/o/token/",
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "Mozilla/5.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            tok = json.loads(resp.read().decode("utf-8"))
+        saved = {
+            "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token") or rt,
+            "expires_at": int(time.time()) + int(tok.get("expires_in", 36000)) - 120,
+            "client_id": cid,
+        }
+        self._save_token(saved)
+        return saved["access_token"]
+
+    def _access_token(self) -> str:
+        if not self.is_configured:
+            raise RuntimeError("Beatport is not logged in. Run dj-sync --beatport-login.")
+        if int(time.time()) >= int(self.token_data.get("expires_at", 0)) and self.token_data.get("refresh_token"):
+            return self.refresh()
+        return self.token_data["access_token"]
+
+    def _request_json(
+        self, method: str, path: str, payload: dict[str, Any] | None = None, timeout: int = 15
+    ) -> dict[str, Any]:
+        url = path if path.startswith("http") else f"{BEATPORT_API_BASE}{path}"
+        for attempt in range(2):
+            headers = {
+                "Authorization": f"Bearer {self._access_token()}",
+                "Accept": "application/json",
+                "User-Agent": "dj-inbox-sync",
+            }
+            data = None
+            if payload is not None:
+                data = json.dumps(payload).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and attempt == 0 and self.token_data.get("refresh_token"):
+                    self.refresh(timeout=timeout)
+                    continue
+                raise
+        return {}
+
+    def search_track(self, artist: str, title: str) -> dict[str, Any] | None:
+        clean_artist = re.sub(r"\s+", " ", (artist or "")).strip()
+        clean_title = re.sub(r"\s+", " ", (title or "")).strip()
+        q = f"{clean_artist} {clean_title}".strip()
+        if not q:
+            return None
+        query = urllib.parse.urlencode({"q": q, "type": "tracks", "per_page": 10})
+        data = self._request_json("GET", f"/catalog/search/?{query}")
+        tracks = data.get("tracks") or []
+        return pick_best_beatport_track(clean_artist, clean_title, tracks)
+
+    def ensure_playlist(self, playlist_name: str) -> int:
+        data = self._request_json("GET", "/my/playlists/?per_page=100")
+        for pl in data.get("results") or []:
+            if (pl.get("name") or "").strip() == playlist_name:
+                return int(pl["id"])
+        created = self._request_json("POST", "/my/playlists/", {"name": playlist_name})
+        return int(created["id"])
+
+    def get_playlist_track_ids(self, playlist_id: int) -> set[int]:
+        ids: set[int] = set()
+        next_url: str | None = f"/my/playlists/{playlist_id}/tracks/?per_page=100"
+        while next_url:
+            data = self._request_json("GET", next_url)
+            for row in data.get("results") or []:
+                track_obj = row.get("track") if isinstance(row.get("track"), dict) else row
+                tid = track_obj.get("id") if isinstance(track_obj, dict) else None
+                if tid is not None:
+                    ids.add(int(tid))
+            next_url = data.get("next")
+        return ids
+
+    def sync_playlist(self, playlist_name: str, track_ids: list[int]) -> tuple[int, int, int]:
+        pid = self.ensure_playlist(playlist_name)
+        existing = self.get_playlist_track_ids(pid)
+        to_add = [tid for tid in dict.fromkeys(track_ids) if tid not in existing]
+        if to_add:
+            self._request_json("POST", f"/my/playlists/{pid}/tracks/bulk/", {"track_ids": to_add})
+        return pid, len(to_add), len(existing)
 
 
 def search_itunes_track(
@@ -329,9 +576,14 @@ def resolve_track_metadata(
     country: str = DEFAULT_ITUNES_COUNTRY,
     odesli_api_key: str = "",
     source_app: str = "",
+    beatport_client: BeatportClient | None = None,
+    existing_apple_url: str = "",
 ) -> dict[str, Any]:
+    """Resolve metadata, then match Beatport first, Apple Music second, else Not Found."""
     info: dict[str, Any] = {}
-    low = source_url.lower()
+    low = (source_url or "").lower()
+
+    # 1. Extract artist/title from source URL if missing
     if is_youtube_source(source_url, source_app):
         if source_url and (not artist or not title):
             yt = resolve_youtube_url(source_url)
@@ -341,43 +593,71 @@ def resolve_track_metadata(
                 info["artist"] = yt["artist"]
             if yt.get("title"):
                 info["title"] = yt["title"]
-        bp_url = search_beatport_track(artist, title) if (artist or title) else None
-        if bp_url:
-            info["beatportUrl"] = bp_url
+    elif "music.apple.com" in low:
+        if not artist or not title or not existing_apple_url:
+            am_meta = resolve_apple_music_url(source_url, default_country=country)
+            artist = artist or (am_meta.get("artist") or "")
+            title = title or (am_meta.get("title") or "")
+            if am_meta.get("artist"):
+                info["artist"] = am_meta["artist"]
+            if am_meta.get("title"):
+                info["title"] = am_meta["title"]
+            if am_meta.get("appleMusicUrl"):
+                info["appleMusicUrl"] = am_meta["appleMusicUrl"]
+                existing_apple_url = existing_apple_url or am_meta["appleMusicUrl"]
+    elif "spotify.com" in low:
+        if not artist or not title:
+            sp = resolve_spotify_url(source_url)
+            artist = artist or (sp.get("artist") or "")
+            title = title or (sp.get("title") or "")
+            if sp.get("artist"):
+                info["artist"] = sp["artist"]
+            if sp.get("title"):
+                info["title"] = sp["title"]
+    elif odesli_api_key and source_url:
+        od = resolve_with_odesli(source_url, api_key=odesli_api_key)
+        artist = artist or (od.get("artist") or "")
+        title = title or (od.get("title") or "")
+        info.update({k: v for k, v in od.items() if v})
+
+    # 2. Search Beatport FIRST (official v4 API when logged in)
+    if beatport_client is not None and beatport_client.is_configured and (artist or title):
+        bp = beatport_client.search_track(artist, title)
+        if bp and bp.get("beatportUrl"):
+            info["beatportUrl"] = bp["beatportUrl"]
+            info["beatportTrackId"] = bp.get("beatportTrackId")
+            info["beatportMixName"] = bp.get("beatportMixName")
+            if not info.get("artist") and not artist and bp.get("artist"):
+                info["artist"] = bp["artist"]
+            if not info.get("title") and not title and bp.get("title"):
+                info["title"] = bp["title"]
             info["matchedPlatform"] = "beatport"
             info["notFound"] = False
             return info
-        am = search_itunes_track(artist, title, country=country, require_match=True) if (artist or title) else {}
+
+    # 3. Search Apple Music SECOND
+    apple_url = info.get("appleMusicUrl") or existing_apple_url
+    if apple_url:
+        info["appleMusicUrl"] = apple_url
+        info["matchedPlatform"] = "apple_music"
+        info["notFound"] = False
+        return info
+
+    if artist or title:
+        am = search_itunes_track(artist, title, country=country, require_match=True)
         if am.get("appleMusicUrl"):
             info["appleMusicUrl"] = am["appleMusicUrl"]
-            if not info.get("artist") and am.get("artist"):
+            if not info.get("artist") and not artist and am.get("artist"):
                 info["artist"] = am["artist"]
-            if not info.get("title") and am.get("title"):
+            if not info.get("title") and not title and am.get("title"):
                 info["title"] = am["title"]
             info["matchedPlatform"] = "apple_music"
             info["notFound"] = False
             return info
-        info["matchedPlatform"] = "not_found"
-        info["notFound"] = True
-        return info
 
-    if "music.apple.com" in low:
-        info.update(resolve_apple_music_url(source_url, default_country=country))
-        if info.get("appleMusicUrl"):
-            info["matchedPlatform"] = "apple_music"
-    elif "spotify.com" in low:
-        info.update(resolve_spotify_url(source_url))
-        found_artist = info.get("artist") or artist
-        found_title = info.get("title") or title
-        if found_artist or found_title:
-            am = search_itunes_track(found_artist, found_title, country=country, require_match=True)
-            if am.get("appleMusicUrl"):
-                info["appleMusicUrl"] = am["appleMusicUrl"]
-                info["matchedPlatform"] = "apple_music"
-    elif odesli_api_key and source_url:
-        info.update(resolve_with_odesli(source_url, api_key=odesli_api_key))
-    elif artist or title:
-        info.update(search_itunes_track(artist, title, country=country, require_match=True))
+    # 4. Not found on either Beatport or Apple Music
+    info["matchedPlatform"] = "not_found"
+    info["notFound"] = True
     return info
 
 
@@ -386,35 +666,39 @@ def enrich_item(
     fetch_remote: bool = True,
     country: str = DEFAULT_ITUNES_COUNTRY,
     odesli_api_key: str = "",
+    beatport_client: BeatportClient | None = None,
+    recheck_beatport: bool = False,
 ) -> bool:
     """Resolve missing streaming URLs and metadata. Returns True if item changed."""
     changed = False
     resolved = item.setdefault("resolved", {})
     source_url = (item.get("sourceUrl") or "").strip()
     source_app = (item.get("sourceApp") or "").strip()
-    youtube = is_youtube_source(source_url, source_app)
 
     if source_url and "music.apple.com" in source_url and not resolved.get("appleMusicUrl"):
         resolved["appleMusicUrl"] = source_url
         changed = True
     if source_url and "beatport.com" in source_url and not resolved.get("beatportUrl"):
         resolved["beatportUrl"] = source_url
+        resolved["matchedPlatform"] = "beatport"
         changed = True
 
-    if youtube:
-        needs_lookup = bool(
-            fetch_remote
-            and (source_url or item.get("artist") or item.get("title"))
-            and not resolved.get("beatportUrl")
-            and not resolved.get("appleMusicUrl")
-            and not resolved.get("notFound")
+    has_beatport = bool(beatport_client and beatport_client.is_configured)
+    needs_beatport_recheck = bool(
+        recheck_beatport
+        and has_beatport
+        and not resolved.get("beatportTrackId")
+    )
+    needs_lookup = bool(
+        fetch_remote
+        and (source_url or item.get("artist") or item.get("title"))
+        and (
+            needs_beatport_recheck
+            or not resolved.get("matchedPlatform")
+            or not item.get("artist")
+            or not item.get("title")
         )
-    else:
-        needs_lookup = bool(
-            fetch_remote
-            and (source_url or item.get("artist") or item.get("title"))
-            and (not resolved.get("appleMusicUrl") or not item.get("artist") or not item.get("title"))
-        )
+    )
 
     if needs_lookup:
         try:
@@ -425,13 +709,13 @@ def enrich_item(
                 country=country,
                 odesli_api_key=odesli_api_key,
                 source_app=source_app,
+                beatport_client=beatport_client,
+                existing_apple_url=resolved.get("appleMusicUrl") or "",
             )
-            if info.get("appleMusicUrl") and not resolved.get("appleMusicUrl"):
-                resolved["appleMusicUrl"] = info["appleMusicUrl"]
-                changed = True
-            if info.get("beatportUrl") and not resolved.get("beatportUrl"):
-                resolved["beatportUrl"] = info["beatportUrl"]
-                changed = True
+            for key in ("appleMusicUrl", "beatportUrl", "beatportTrackId", "beatportMixName"):
+                if info.get(key) and resolved.get(key) != info[key]:
+                    resolved[key] = info[key]
+                    changed = True
             if info.get("matchedPlatform") and resolved.get("matchedPlatform") != info["matchedPlatform"]:
                 resolved["matchedPlatform"] = info["matchedPlatform"]
                 changed = True
@@ -444,7 +728,7 @@ def enrich_item(
             if info.get("title") and not item.get("title"):
                 item["title"] = info["title"]
                 changed = True
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as exc:
             print(f"  [warn] Metadata lookup skipped for {source_url or item.get('title')}: {exc}", file=sys.stderr)
 
     return changed
@@ -480,19 +764,26 @@ def format_tags(tags: dict[str, Any]) -> str:
     return " | ".join(parts) if parts else "(no tags)"
 
 
-def is_youtube_not_found(item: dict[str, Any]) -> bool:
+def is_not_found(item: dict[str, Any]) -> bool:
     resolved = item.get("resolved") or {}
+    if resolved.get("notFound") or resolved.get("matchedPlatform") == "not_found":
+        return True
     return bool(
         is_youtube_source(item.get("sourceUrl") or "", item.get("sourceApp") or "")
-        and (resolved.get("notFound") or (not resolved.get("beatportUrl") and not resolved.get("appleMusicUrl")))
+        and not resolved.get("beatportUrl")
+        and not resolved.get("appleMusicUrl")
     )
 
 
-def render_youtube_not_found(items: list[dict[str, Any]]) -> str:
-    missing = [x for x in items if is_youtube_not_found(x)]
-    lines = ["# YouTube Songs Not Found (Beatport & Apple Music)", ""]
+def is_youtube_not_found(item: dict[str, Any]) -> bool:
+    return is_not_found(item)
+
+
+def render_not_found(items: list[dict[str, Any]]) -> str:
+    missing = [x for x in items if is_not_found(x)]
+    lines = ["# Songs Not Found (Beatport & Apple Music)", ""]
     if not missing:
-        lines.append("No missing YouTube tracks.")
+        lines.append("No missing tracks.")
         return "\n".join(lines) + "\n"
     for idx, item in enumerate(missing, 1):
         artist = item.get("artist") or "Unknown Artist"
@@ -502,11 +793,45 @@ def render_youtube_not_found(items: list[dict[str, Any]]) -> str:
         lines.append(f"- **ID:** `{item.get('id', '')}`")
         lines.append(f"- **Tags:** {tag_str}")
         if item.get("sourceUrl"):
-            lines.append(f"- **YouTube:** {item['sourceUrl']}")
+            lines.append(f"- **Source:** {item['sourceUrl']}")
         if item.get("notes"):
             lines.append(f"- **Note:** {item['notes']}")
         lines.append("")
     return "\n".join(lines)
+
+
+def render_youtube_not_found(items: list[dict[str, Any]]) -> str:
+    return render_not_found(items)
+
+
+def _render_checklist_item(idx: int, item: dict[str, Any]) -> list[str]:
+    artist = item.get("artist") or "Unknown Artist"
+    title = item.get("title") or "Untitled"
+    resolved = item.get("resolved") or {}
+    platform = resolved.get("matchedPlatform")
+    mix = resolved.get("beatportMixName")
+    mix_note = f" ({mix})" if (platform == "beatport" and mix and mix.lower() not in title.lower()) else ""
+    badge = f" [{platform.replace('_', ' ').title()}]" if platform in ("beatport", "apple_music") else ""
+    apple_url, beatport_url = build_search_urls(item)
+    tag_str = format_tags(item.get("tags") or {})
+    lines = [
+        f"### {idx}. {artist} — {title}{mix_note}{badge}",
+        f"- **ID:** `{item.get('id', '')}`",
+        f"- **Tags:** {tag_str}",
+    ]
+    if item.get("notes"):
+        lines.append(f"- **Note:** {item['notes']}")
+    if platform == "beatport" and resolved.get("beatportUrl"):
+        lines.append(f"- **Beatport:** {resolved['beatportUrl']}")
+    else:
+        if apple_url:
+            lines.append(f"- **Apple Music:** {apple_url}")
+        if beatport_url:
+            lines.append(f"- **Beatport:** {beatport_url}")
+    if item.get("sourceUrl") and is_youtube_source(item["sourceUrl"], item.get("sourceApp") or ""):
+        lines.append(f"- **YouTube:** {item['sourceUrl']}")
+    lines.append("")
+    return lines
 
 
 def render_checklist(items: list[dict[str, Any]]) -> str:
@@ -515,37 +840,26 @@ def render_checklist(items: list[dict[str, Any]]) -> str:
         lines.append("No pending tracks.")
         return "\n".join(lines) + "\n"
 
-    found_items = [x for x in items if not is_youtube_not_found(x)]
-    missing_yt = [x for x in items if is_youtube_not_found(x)]
+    beatport_items = [x for x in items if (x.get("resolved") or {}).get("matchedPlatform") == "beatport" and not is_not_found(x)]
+    apple_items = [x for x in items if x not in beatport_items and not is_not_found(x)]
+    missing_items = [x for x in items if is_not_found(x)]
 
-    for idx, item in enumerate(found_items, 1):
-        artist = item.get("artist") or "Unknown Artist"
-        title = item.get("title") or "Untitled"
-        resolved = item.get("resolved") or {}
-        platform = resolved.get("matchedPlatform")
-        badge = f" [{platform.replace('_', ' ').title()}]" if platform in ("beatport", "apple_music") else ""
-        apple_url, beatport_url = build_search_urls(item)
-        tag_str = format_tags(item.get("tags") or {})
-        lines.append(f"## {idx}. {artist} — {title}{badge}")
-        lines.append(f"- **ID:** `{item.get('id', '')}`")
-        lines.append(f"- **Tags:** {tag_str}")
-        if item.get("notes"):
-            lines.append(f"- **Note:** {item['notes']}")
-        if platform == "beatport" and resolved.get("beatportUrl"):
-            lines.append(f"- **Beatport:** {resolved['beatportUrl']}")
-        else:
-            if apple_url:
-                lines.append(f"- **Apple Music:** {apple_url}")
-            if beatport_url:
-                lines.append(f"- **Beatport:** {beatport_url}")
-        if item.get("sourceUrl") and is_youtube_source(item["sourceUrl"], item.get("sourceApp") or ""):
-            lines.append(f"- **YouTube:** {item['sourceUrl']}")
+    if beatport_items:
+        lines.append("## Beatport Matches (00 DJ Inbox)")
         lines.append("")
+        for idx, item in enumerate(beatport_items, 1):
+            lines.extend(_render_checklist_item(idx, item))
 
-    if missing_yt:
-        lines.append("## YouTube Songs Not Found (Beatport & Apple Music)")
+    if apple_items:
+        lines.append("## Apple Music Fallback (00 DJ Inbox)")
         lines.append("")
-        for idx, item in enumerate(missing_yt, 1):
+        for idx, item in enumerate(apple_items, 1):
+            lines.extend(_render_checklist_item(idx, item))
+
+    if missing_items:
+        lines.append("## Songs Not Found (Beatport & Apple Music)")
+        lines.append("")
+        for idx, item in enumerate(missing_items, 1):
             artist = item.get("artist") or "Unknown Artist"
             title = item.get("title") or "Untitled"
             tag_str = format_tags(item.get("tags") or {})
@@ -553,7 +867,7 @@ def render_checklist(items: list[dict[str, Any]]) -> str:
             lines.append(f"- **ID:** `{item.get('id', '')}`")
             lines.append(f"- **Tags:** {tag_str}")
             if item.get("sourceUrl"):
-                lines.append(f"- **YouTube:** {item['sourceUrl']}")
+                lines.append(f"- **Source:** {item['sourceUrl']}")
             if item.get("notes"):
                 lines.append(f"- **Note:** {item['notes']}")
             lines.append("")
@@ -693,10 +1007,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--storage", choices=["gist", "icloud"], help="Override DJ_INBOX_STORAGE.")
     parser.add_argument("--no-resolve", action="store_true", help="Skip remote metadata/store lookups.")
     parser.add_argument("--dry-run", action="store_true", help="Print pending tracks without writing changes.")
-    parser.add_argument("--open-apple-music", action="store_true", help="Open resolved Apple Music links in Music.app.")
-    parser.add_argument("--open-matches", action="store_true", help="Open Beatport matches in browser and Apple Music matches in Music.app.")
+    parser.add_argument("--beatport-login", action="store_true", help="Log in to Beatport interactively and save OAuth token locally.")
+    parser.add_argument("--recheck-beatport", action="store_true", help="Re-check all pending tracks against Beatport first.")
+    parser.add_argument("--sync-playlists", action="store_true", help="Sync Beatport hits into Beatport '00 DJ Inbox' playlist.")
+    parser.add_argument("--open-apple-music", action="store_true", help="Open Apple Music fallback links in Music.app.")
+    parser.add_argument("--open-matches", action="store_true", help="Open Beatport matches in browser and Apple Music fallbacks in Music.app.")
     parser.add_argument("--export-checklist", metavar="FILE", help="Write pending tracks to a Markdown checklist.")
-    parser.add_argument("--not-found-file", metavar="FILE", help="Path for YouTube songs not found on Beatport or Apple Music.")
+    parser.add_argument("--not-found-file", metavar="FILE", help="Path for songs not found on Beatport or Apple Music.")
     parser.add_argument("--mark-synced", nargs="+", metavar="ID", help="Mark one or more item IDs as synced (or ALL).")
     parser.add_argument("--show-qr", action="store_true", help="Open a temporary local QR code to pair iPhone Safari.")
     args = parser.parse_args(argv)
@@ -705,6 +1022,16 @@ def main(argv: list[str] | None = None) -> int:
     env_map = load_dotenv(repo_dir / ".env")
     if args.show_qr:
         return show_setup_qr(env_map)
+
+    beatport_token_path = repo_dir / get_setting("BEATPORT_TOKEN_FILE", env_map, DEFAULT_BEATPORT_TOKEN_FILE)
+    beatport_client = BeatportClient(beatport_token_path)
+
+    if args.beatport_login:
+        username = input("Beatport username or email: ").strip()
+        password = getpass.getpass("Beatport password (not saved): ")
+        beatport_client.login(username, password)
+        print(f"Beatport login succeeded. OAuth token saved to {beatport_token_path} (mode 600).")
+        return 0
 
     store = build_store(env_map, args.storage)
     items = store.load()
@@ -722,7 +1049,14 @@ def main(argv: list[str] | None = None) -> int:
     odesli_api_key = get_setting("ODESLI_API_KEY", env_map, "")
     any_changed = False
     for item in pending:
-        if enrich_item(item, fetch_remote=not args.no_resolve, country=country, odesli_api_key=odesli_api_key):
+        if enrich_item(
+            item,
+            fetch_remote=not args.no_resolve,
+            country=country,
+            odesli_api_key=odesli_api_key,
+            beatport_client=beatport_client,
+            recheck_beatport=args.recheck_beatport,
+        ):
             any_changed = True
 
     if any_changed and not args.dry_run:
@@ -731,11 +1065,30 @@ def main(argv: list[str] | None = None) -> int:
     checklist = render_checklist(pending)
     print(checklist)
 
-    missing_yt = [x for x in pending if is_youtube_not_found(x)]
-    if missing_yt and not args.dry_run:
+    missing = [x for x in pending if is_not_found(x)]
+    if missing and not args.dry_run:
         not_found_path = Path(args.not_found_file) if args.not_found_file else (repo_dir / DEFAULT_NOT_FOUND_FILE)
-        not_found_path.write_text(render_youtube_not_found(pending), encoding="utf-8")
-        print(f"Wrote {len(missing_yt)} unfound YouTube track(s) to {not_found_path}")
+        not_found_path.write_text(render_not_found(pending), encoding="utf-8")
+        print(f"Wrote {len(missing)} unfound track(s) to {not_found_path}")
+
+    if args.sync_playlists and not args.dry_run:
+        playlist_name = get_setting("DJ_INBOX_PLAYLIST", env_map, get_setting("APPLE_MUSIC_PLAYLIST", env_map, "00 DJ Inbox"))
+        bp_ids = [
+            int((x.get("resolved") or {})["beatportTrackId"])
+            for x in pending
+            if (x.get("resolved") or {}).get("matchedPlatform") == "beatport"
+            and (x.get("resolved") or {}).get("beatportTrackId")
+        ]
+        if bp_ids:
+            if not beatport_client.is_configured:
+                print("Beatport not logged in. Run: dj-sync --beatport-login", file=sys.stderr)
+            else:
+                pid, added_cnt, existing_cnt = beatport_client.sync_playlist(playlist_name, bp_ids)
+                print(
+                    f"Beatport playlist '{playlist_name}' (id={pid}): added {added_cnt} new track(s) ({existing_cnt} already present)."
+                )
+        else:
+            print("No Beatport-matched tracks to sync.")
 
     if args.export_checklist:
         Path(args.export_checklist).write_text(checklist, encoding="utf-8")
@@ -745,13 +1098,16 @@ def main(argv: list[str] | None = None) -> int:
         playlist_name = get_setting("APPLE_MUSIC_PLAYLIST", env_map, "00 DJ Inbox")
         opened_music = False
         for item in pending:
-            if is_youtube_not_found(item):
+            if is_not_found(item):
                 continue
             resolved = item.get("resolved") or {}
-            if args.open_matches and resolved.get("matchedPlatform") == "beatport" and resolved.get("beatportUrl"):
-                subprocess.run(["open", resolved["beatportUrl"]], check=False)
+            if resolved.get("matchedPlatform") == "beatport":
+                if args.open_matches and resolved.get("beatportUrl"):
+                    subprocess.run(["open", resolved["beatportUrl"]], check=False)
                 continue
-            apple_url = resolved.get("appleMusicUrl") or (build_search_urls(item)[0] if not is_youtube_source(item.get("sourceUrl") or "", item.get("sourceApp") or "") else "")
+            apple_url = resolved.get("appleMusicUrl") or (
+                build_search_urls(item)[0] if not is_youtube_source(item.get("sourceUrl") or "", item.get("sourceApp") or "") else ""
+            )
             if apple_url:
                 if not opened_music:
                     ensure_apple_music_playlist(playlist_name)
