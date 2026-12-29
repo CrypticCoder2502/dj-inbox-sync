@@ -192,6 +192,35 @@ class DjSyncTests(unittest.TestCase):
         unrelated = dj_sync.pick_best_beatport_track("Other Artist", "Different Track", candidates)
         self.assertIsNone(unrelated)
 
+        # Reject wrong remixer when a specific remix is requested
+        wrong_remix = dj_sync.pick_best_beatport_track("Fab Massimo", "Replace It (WEMI Remix)", candidates)
+        self.assertIsNone(wrong_remix)
+
+        # Skip non-streamable tracks in favor of streamable releases
+        stream_cands = [
+            {
+                "id": 7245,
+                "name": "Sound of Bamboo",
+                "mix_name": "Boo Extended Mix",
+                "slug": "sound-of-bamboo",
+                "artists": [{"name": "Flickman"}],
+                "is_available_for_streaming": False,
+            },
+            {
+                "id": 21084035,
+                "name": "The Sound of Bamboo",
+                "mix_name": "Original Mix",
+                "slug": "the-sound-of-bamboo",
+                "artists": [{"name": "Flickman"}],
+                "is_available_for_streaming": True,
+            },
+        ]
+        stream_pick = dj_sync.pick_best_beatport_track(
+            "Flickman", "The Sound of Bamboo (Boo Extended Mix)", stream_cands
+        )
+        self.assertIsNotNone(stream_pick)
+        self.assertEqual(stream_pick["beatportTrackId"], 21084035)
+
     def test_resolution_prefers_beatport_then_apple_music_then_not_found(self) -> None:
         fake_bp = mock.MagicMock(spec=dj_sync.BeatportClient)
         fake_bp.is_configured = True

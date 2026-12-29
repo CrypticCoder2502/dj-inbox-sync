@@ -289,15 +289,30 @@ def fetch_beatport_client_id(timeout: int = 15) -> str:
     raise RuntimeError("Could not locate Beatport docs API_CLIENT_ID.")
 
 
+def _extract_remix_qualifiers(title: str) -> set[str]:
+    """Extract distinctive remixer/version tokens inside parentheses/brackets when a remix is requested."""
+    remix_markers = {"remix", "edit", "vip", "dub", "bootleg", "rework"}
+    stop = remix_markers | {"extended", "original", "radio", "club", "mix", "version", "feat", "ft", "the", "a", "an"}
+    qualifiers: set[str] = set()
+    for group in re.findall(r"[\(\[]([^\)\]]+)[\)\]]", title or ""):
+        tokens = _normalize_tokens(group)
+        if tokens & remix_markers:
+            qualifiers |= (tokens - stop)
+    return qualifiers
+
+
 def pick_best_beatport_track(
     artist: str, title: str, candidates: list[dict[str, Any]]
 ) -> dict[str, Any] | None:
     req_tokens = _normalize_tokens(title)
     remix_markers = {"remix", "edit", "vip", "dub", "bootleg", "rework"}
     wants_remix = bool(req_tokens & remix_markers)
+    remix_qualifiers = _extract_remix_qualifiers(title) if wants_remix else set()
 
     best: tuple[float, dict[str, Any]] | None = None
     for cand in candidates:
+        if cand.get("is_available_for_streaming") is False:
+            continue
         tid = cand.get("id")
         slug = cand.get("slug") or ""
         name = (cand.get("name") or "").strip()
@@ -310,6 +325,11 @@ def pick_best_beatport_track(
 
         if not tid or not is_track_match(artist, title, all_artists, combined_title):
             continue
+
+        if remix_qualifiers:
+            cand_remix_tokens = _normalize_tokens(mix_name) | _normalize_tokens(" ".join(remixers))
+            if not (remix_qualifiers & cand_remix_tokens):
+                continue
 
         score = 0.0
         mix_low = mix_name.lower()
