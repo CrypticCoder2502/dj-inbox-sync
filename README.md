@@ -27,6 +27,9 @@ dj-sync --recheck-beatport --sync-playlists
 # Open Beatport matches in browser and Apple Music fallbacks in Music.app
 dj-sync --open-matches
 
+# View cumulative list of all tracks not found on Beatport or Apple Music (saved locally in not-found.md and in your private Gist)
+dj-sync --not-found
+
 # Mark synced items once tagged in Rekordbox
 python3 dj_sync.py --mark-synced <ITEM_ID>
 python3 dj_sync.py --mark-synced ALL

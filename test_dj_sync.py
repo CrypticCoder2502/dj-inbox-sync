@@ -306,6 +306,67 @@ class DjSyncTests(unittest.TestCase):
                 {"track_ids": [30, 40]},
             )
 
+    def test_not_found_list_is_cumulative_deduplicated_and_saved_to_gist(self) -> None:
+        items = [
+            {
+                "id": "old-synced",
+                "capturedAt": "2026-12-20T10:00:00Z",
+                "artist": "makaan",
+                "title": "Tose Naina",
+                "resolved": {"matchedPlatform": "not_found", "notFound": True},
+                "tags": {"rating": 1},
+                "status": "synced",
+            },
+            {
+                "id": "dup-newer",
+                "capturedAt": "2026-12-28T13:12:07Z",
+                "artist": "makaan",
+                "title": "Tose Naina",
+                "resolved": {"matchedPlatform": "not_found", "notFound": True},
+                "tags": {"rating": 3, "manualPlaylists": ["Bolly Techno"]},
+                "status": "pending",
+            },
+            {
+                "id": "other-missing",
+                "capturedAt": "2026-12-28T15:56:30Z",
+                "artist": "Gabriel Bone",
+                "title": "C'mon I'm Losing It",
+                "resolved": {"matchedPlatform": "not_found", "notFound": True},
+                "tags": {"rating": 3},
+                "status": "synced",
+            },
+            {
+                "id": "found-one",
+                "capturedAt": "2026-12-28T16:00:00Z",
+                "artist": "Fab Massimo",
+                "title": "Replace It",
+                "resolved": {"matchedPlatform": "beatport", "beatportTrackId": 31212386, "notFound": False},
+                "tags": {},
+                "status": "pending",
+            },
+        ]
+        collected = dj_sync.collect_not_found_items(items)
+        self.assertEqual([x["id"] for x in collected], ["other-missing", "dup-newer"])
+
+        md = dj_sync.render_not_found(items)
+        self.assertIn("Total tracked: 2", md)
+        self.assertIn("Gabriel Bone — C'mon I'm Losing It", md)
+        self.assertIn("makaan — Tose Naina", md)
+        self.assertIn("https://soundcloud.com/search?q=", md)
+        self.assertIn("https://www.youtube.com/results?search_query=", md)
+        self.assertNotIn("Fab Massimo", md)
+
+        store = dj_sync.GistStore("gist999", "tok_secret")
+        fake_patch = mock.MagicMock()
+        fake_patch.__enter__.return_value.read.return_value = b"{}"
+        with mock.patch("urllib.request.urlopen", return_value=fake_patch) as m_open:
+            store.save(items, not_found_md=md)
+            req = m_open.call_args[0][0]
+            self.assertEqual(req.get_method(), "PATCH")
+            sent = json.loads(req.data.decode("utf-8"))
+            self.assertIn("dj-inbox.json", sent["files"])
+            self.assertEqual(sent["files"]["not-found.md"]["content"], md)
+
 
 if __name__ == "__main__":
     unittest.main()

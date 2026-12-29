@@ -63,7 +63,7 @@ class InboxStore:
     def load(self) -> list[dict[str, Any]]:
         raise NotImplementedError
 
-    def save(self, items: list[dict[str, Any]]) -> None:
+    def save(self, items: list[dict[str, Any]], not_found_md: str | None = None) -> None:
         raise NotImplementedError
 
 
@@ -80,11 +80,14 @@ class ICloudStore(InboxStore):
         data = json.loads(text)
         return data if isinstance(data, list) else []
 
-    def save(self, items: list[dict[str, Any]]) -> None:
+    def save(self, items: list[dict[str, Any]], not_found_md: str | None = None) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp.replace(self.path)
+        if not_found_md is not None:
+            nf_path = self.path.parent / DEFAULT_NOT_FOUND_FILE
+            nf_path.write_text(not_found_md, encoding="utf-8")
 
 
 class GistStore(InboxStore):
@@ -113,15 +116,24 @@ class GistStore(InboxStore):
         data = json.loads(entry["content"])
         return data if isinstance(data, list) else []
 
-    def save(self, items: list[dict[str, Any]]) -> None:
-        body = json.dumps(
-            {
-                "files": {
-                    INBOX_FILENAME: {
-                        "content": json.dumps(items, indent=2, ensure_ascii=False) + "\n"
-                    }
-                }
+    def save(self, items: list[dict[str, Any]], not_found_md: str | None = None) -> None:
+        files_payload: dict[str, dict[str, str]] = {
+            INBOX_FILENAME: {
+                "content": json.dumps(items, indent=2, ensure_ascii=False) + "\n"
             }
+        }
+        if not_found_md is not None:
+            files_payload[DEFAULT_NOT_FOUND_FILE] = {"content": not_found_md}
+        body = json.dumps({"files": files_payload}).encode("utf-8")
+        headers = self._headers()
+        headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url, data=body, headers=headers, method="PATCH")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+
+    def save_not_found(self, not_found_md: str) -> None:
+        body = json.dumps(
+            {"files": {DEFAULT_NOT_FOUND_FILE: {"content": not_found_md}}}
         ).encode("utf-8")
         headers = self._headers()
         headers["Content-Type"] = "application/json"
@@ -799,9 +811,31 @@ def is_youtube_not_found(item: dict[str, Any]) -> bool:
     return is_not_found(item)
 
 
+def collect_not_found_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return all unfound tracks across pending and synced history, deduplicated newest-first."""
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    ordered = sorted(
+        (x for x in items if is_not_found(x)),
+        key=lambda x: str(x.get("capturedAt") or x.get("id") or ""),
+        reverse=True,
+    )
+    for item in ordered:
+        artist = (item.get("artist") or "").strip().lower()
+        title = (item.get("title") or "").strip().lower()
+        key = (artist, title) if (artist or title) else ("", str(item.get("id") or ""))
+        if key not in by_key:
+            by_key[key] = item
+    return list(by_key.values())
+
+
 def render_not_found(items: list[dict[str, Any]]) -> str:
-    missing = [x for x in items if is_not_found(x)]
-    lines = ["# Songs Not Found (Beatport & Apple Music)", ""]
+    missing = collect_not_found_items(items)
+    lines = [
+        "# Songs Not Found (Beatport & Apple Music)",
+        "",
+        f"Total tracked: {len(missing)}",
+        "",
+    ]
     if not missing:
         lines.append("No missing tracks.")
         return "\n".join(lines) + "\n"
@@ -809,13 +843,20 @@ def render_not_found(items: list[dict[str, Any]]) -> str:
         artist = item.get("artist") or "Unknown Artist"
         title = item.get("title") or "Untitled"
         tag_str = format_tags(item.get("tags") or {})
+        captured = str(item.get("capturedAt") or "")[:10]
+        status = item.get("status") or "pending"
+        query = urllib.parse.quote(f"{artist} {title}".strip())
         lines.append(f"## {idx}. {artist} — {title}")
         lines.append(f"- **ID:** `{item.get('id', '')}`")
+        if captured:
+            lines.append(f"- **Captured:** {captured} ({status})")
         lines.append(f"- **Tags:** {tag_str}")
         if item.get("sourceUrl"):
             lines.append(f"- **Source:** {item['sourceUrl']}")
         if item.get("notes"):
             lines.append(f"- **Note:** {item['notes']}")
+        lines.append(f"- **Search SoundCloud:** https://soundcloud.com/search?q={query}")
+        lines.append(f"- **Search YouTube:** https://www.youtube.com/results?search_query={query}")
         lines.append("")
     return "\n".join(lines)
 
@@ -1033,7 +1074,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--open-apple-music", action="store_true", help="Open Apple Music fallback links in Music.app.")
     parser.add_argument("--open-matches", action="store_true", help="Open Beatport matches in browser and Apple Music fallbacks in Music.app.")
     parser.add_argument("--export-checklist", metavar="FILE", help="Write pending tracks to a Markdown checklist.")
-    parser.add_argument("--not-found-file", metavar="FILE", help="Path for songs not found on Beatport or Apple Music.")
+    parser.add_argument("--not-found", action="store_true", help="Print the cumulative list of all tracks not found on Beatport or Apple Music.")
+    parser.add_argument("--not-found-file", metavar="FILE", help="Path for cumulative list of songs not found on Beatport or Apple Music.")
     parser.add_argument("--mark-synced", nargs="+", metavar="ID", help="Mark one or more item IDs as synced (or ALL).")
     parser.add_argument("--show-qr", action="store_true", help="Open a temporary local QR code to pair iPhone Safari.")
     args = parser.parse_args(argv)
@@ -1055,12 +1097,23 @@ def main(argv: list[str] | None = None) -> int:
 
     store = build_store(env_map, args.storage)
     items = store.load()
+    not_found_path = Path(args.not_found_file) if args.not_found_file else (repo_dir / DEFAULT_NOT_FOUND_FILE)
+
+    if args.not_found:
+        not_found_md = render_not_found(items)
+        print(not_found_md)
+        if not args.dry_run:
+            not_found_path.write_text(not_found_md, encoding="utf-8")
+        return 0
 
     if args.mark_synced:
         targets = None if "ALL" in [x.upper() for x in args.mark_synced] else set(args.mark_synced)
         updated = mark_items_synced(items, targets)
-        if not args.dry_run and updated > 0:
-            store.save(items)
+        not_found_md = render_not_found(items)
+        if not args.dry_run:
+            if updated > 0:
+                store.save(items, not_found_md=not_found_md)
+            not_found_path.write_text(not_found_md, encoding="utf-8")
         print(f"Marked {updated} item(s) as synced.")
         return 0
 
@@ -1079,17 +1132,20 @@ def main(argv: list[str] | None = None) -> int:
         ):
             any_changed = True
 
-    if any_changed and not args.dry_run:
-        store.save(items)
+    all_missing = collect_not_found_items(items)
+    not_found_md = render_not_found(items)
+    if not args.dry_run:
+        if any_changed:
+            store.save(items, not_found_md=not_found_md)
+        elif isinstance(store, GistStore) and all_missing:
+            store.save_not_found(not_found_md)
+        not_found_path.write_text(not_found_md, encoding="utf-8")
 
     checklist = render_checklist(pending)
     print(checklist)
 
-    missing = [x for x in pending if is_not_found(x)]
-    if missing and not args.dry_run:
-        not_found_path = Path(args.not_found_file) if args.not_found_file else (repo_dir / DEFAULT_NOT_FOUND_FILE)
-        not_found_path.write_text(render_not_found(pending), encoding="utf-8")
-        print(f"Wrote {len(missing)} unfound track(s) to {not_found_path}")
+    if all_missing and not args.dry_run:
+        print(f"Saved {len(all_missing)} cumulative unfound track(s) to {not_found_path} (and Gist not-found.md)")
 
     if args.sync_playlists and not args.dry_run:
         playlist_name = get_setting("DJ_INBOX_PLAYLIST", env_map, get_setting("APPLE_MUSIC_PLAYLIST", env_map, "00 DJ Inbox"))
