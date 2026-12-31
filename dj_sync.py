@@ -237,12 +237,28 @@ def _normalize_tokens(text: str) -> set[str]:
     return {w for w in words if len(w) > 1 and w not in _STOP_WORDS}
 
 
+_PAREN_GROUP_RE = re.compile(r"\s*[\(\[][^\)\]]*[\)\]]")
+_FEAT_TAIL_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\b.*$", re.IGNORECASE)
+
+
+def _strip_title_qualifiers(title: str) -> str:
+    cleaned = _PAREN_GROUP_RE.sub(" ", title or "")
+    cleaned = _FEAT_TAIL_RE.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def is_track_match(query_artist: str, query_title: str, cand_artist: str, cand_title: str) -> bool:
     q_title = _normalize_tokens(query_title)
     c_title = _normalize_tokens(cand_title)
     if not q_title or not c_title:
         return False
-    title_overlap = len(q_title & c_title) / len(q_title)
+    q_core = _normalize_tokens(_strip_title_qualifiers(query_title))
+    c_core = _normalize_tokens(_strip_title_qualifiers(cand_title))
+    if q_core:
+        target = c_core or c_title
+        title_overlap = len(q_core & target) / len(q_core)
+    else:
+        title_overlap = len(q_title & c_title) / len(q_title)
     if title_overlap < 0.5:
         return False
     q_artist = _normalize_tokens(query_artist)

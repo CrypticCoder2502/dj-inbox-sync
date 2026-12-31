@@ -196,6 +196,34 @@ class DjSyncTests(unittest.TestCase):
         wrong_remix = dj_sync.pick_best_beatport_track("Fab Massimo", "Replace It (WEMI Remix)", candidates)
         self.assertIsNone(wrong_remix)
 
+        # Reject unrelated core titles that only share parenthetical qualifiers (Radio Edit, feat. ...)
+        false_title_cands = [
+            {
+                "id": 20342661,
+                "name": "In God We Trust (Radio Edit)",
+                "mix_name": "Radio Edit",
+                "slug": "in-god-we-trust-radio-edit",
+                "artists": [{"name": "We In Music"}],
+                "is_available_for_streaming": True,
+            },
+            {
+                "id": 754719,
+                "name": "Somedays (feat. Ann Saunderson)",
+                "mix_name": "Original Mix",
+                "slug": "somedays-feat-ann-saunderson",
+                "artists": [{"name": "Octave One"}],
+                "is_available_for_streaming": True,
+            },
+        ]
+        self.assertIsNone(
+            dj_sync.pick_best_beatport_track("We In Music", "Grandlife (Radio Edit)", false_title_cands)
+        )
+        self.assertIsNone(
+            dj_sync.pick_best_beatport_track(
+                "Octave One", "Blackwater (feat. Ann Saunderson)", false_title_cands
+            )
+        )
+
         # Skip non-streamable tracks in favor of streamable releases
         stream_cands = [
             {
